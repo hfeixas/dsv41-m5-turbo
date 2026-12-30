@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 UPSTREAM_URL="${TENSORFOLD_REPO:-https://github.com/ashhart/TensorFold.git}"
-BASE_SHA="91e55bb8f4775bf416d38453aaa21b2874c3961d"
+BASE_SHA="3e4dc8924b6f2fba1441d9470ada1fa350e1b80e"
 PATCH_FILE="$ROOT/patches/dsv41-m5-200toks.patch"
 WORK_DIR="${WORK_DIR:-$ROOT/.build/TensorFold}"
 OUT_DIR="$ROOT/bin"
@@ -43,7 +43,7 @@ git -C "$WORK_DIR" apply "$PATCH_FILE"
 echo "==> Building tensorfold-dsv41 and tf-dsv41-token-map (Metal 4 NAX)"
 (
   cd "$WORK_DIR"
-  "$ZIG_BIN" build dsv41-metal-serve dsv41-assets
+  "$ZIG_BIN" build dsv41-metal-serve dsv41-assets -Doptimize=ReleaseFast
 )
 
 cp -f "$WORK_DIR/zig-out/bin/tensorfold-dsv41" "$OUT_DIR/tensorfold-dsv41"

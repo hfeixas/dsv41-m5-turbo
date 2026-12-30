@@ -57,10 +57,12 @@ export TF_DSV41_CALIB="${TF_DSV41_CALIB:-zig}"
 # 2. Lossy turbo levers (disable all of section 2 + 3 for strict 0-ULP parity)
 export TF_DSV41_DENSE_MXFP4="${TF_DSV41_DENSE_MXFP4:-ultra}"
 export TF_DSV41_HEAD_FP8="${TF_DSV41_HEAD_FP8:-mxfp4}"
-export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.58}"
+export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.52}"
 
-# 3. Speculative draft shaping & acceptance tuning
+# 3. Speculative draft shaping & multi-stream fairness scheduling
+# For 8-stream high-concurrency deployments on 512 GB: PARALLEL=8 PROMPT_CACHE_GIB=16 ./serve.sh
 export TF_DSV41_DEPTH="${TF_DSV41_DEPTH:-cost}"
+export TF_DSV41_DEPTH_JOINT="${TF_DSV41_DEPTH_JOINT:-2}"
 export TF_DSV41_COPY_DRAFTER="${TF_DSV41_COPY_DRAFTER:-1}"
 export TF_DSV41_SAMPLED_CAL="${TF_DSV41_SAMPLED_CAL:-1}"
 export TF_DSV41_CODE_ACCEPT="${TF_DSV41_CODE_ACCEPT:-1}"

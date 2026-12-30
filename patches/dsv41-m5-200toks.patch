@@ -336,7 +336,7 @@ index a076db2d0b..c693dbc146 100644
  #define TF_UCUT8  9002221647691776ul
  
 diff --git a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
-index 5a8ff01792..b28e35f18a 100644
+index 5a8ff01792..336636d2b9 100644
 --- a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 +++ b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 @@ -4,6 +4,9 @@ using namespace metal;
@@ -349,7 +349,7 @@ index 5a8ff01792..b28e35f18a 100644
  
  struct XdecExpertPtrs {
    device const uchar* w1p;
-@@ -25,11 +28,17 @@ inline float2 xdec_fp4_pair(uint b) {
+@@ -25,11 +28,32 @@ inline float2 xdec_fp4_pair(uint b) {
    return float2(as_type<half2>(mags | signs));
  }
  
@@ -366,10 +366,25 @@ index 5a8ff01792..b28e35f18a 100644
    const int d = int(e) - 127, d1 = d / 2;
 -  return fma(p * 16384.0f * as_type<float>(uint(d1 + 127) << 23), as_type<float>(uint(d - d1 + 127) << 23), acc);
 +  return xdec_ctl_sum(fma(p * 16384.0f * as_type<float>(uint(d1 + 127) << 23), as_type<float>(uint(d - d1 + 127) << 23), acc));
++}
++
++template <uint RP>
++inline void xdec_scaled_fma_multi(const thread float (&p)[RP], uchar e, thread float (&acc)[RP]) {
++  if (e - 1u < 240u) {
++    const float sc = as_type<float>((uint(e) + 14u) << 23);
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = xdec_ctl_sum(fma(p[r], sc, acc[r]));
++  } else if (e == 255u) {
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = NAN;
++  } else {
++    const int d = int(e) - 127, d1 = d / 2;
++    const float f1 = 16384.0f * as_type<float>(uint(d1 + 127) << 23);
++    const float f2 = as_type<float>(uint(d - d1 + 127) << 23);
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = xdec_ctl_sum(fma(p[r] * f1, f2, acc[r]));
++  }
  }
  
  inline void xdec_stage32(threadgroup bfloat* dst, uint4 raw, uchar scode) {
-@@ -98,7 +107,7 @@ inline float xdec_sum8(float v) {
+@@ -98,7 +122,7 @@ inline float xdec_sum8(float v) {
  }
  
  template <uint RP>
@@ -378,7 +393,7 @@ index 5a8ff01792..b28e35f18a 100644
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) p[r] = 0.0f;
    _Pragma("clang loop unroll(full)") for (uint w = 0u; w < 4u; ++w) {
      const uint v = q[w];
-@@ -107,11 +116,11 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
+@@ -107,11 +131,11 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
      const float2 f2 = xdec_fp4_pair((v >> 16u) & 0xFFu);
      const float2 f3 = xdec_fp4_pair((v >> 24u) & 0xFFu);
      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
@@ -395,7 +410,7 @@ index 5a8ff01792..b28e35f18a 100644
        p[r] = fma(a0.x, f0.x, fma(a0.y, f0.y, p[r]));
        p[r] = fma(a1.x, f1.x, fma(a1.y, f1.y, p[r]));
        p[r] = fma(a2.x, f2.x, fma(a2.y, f2.y, p[r]));
-@@ -120,6 +129,37 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
+@@ -120,6 +144,37 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
    }
  }
  
@@ -433,7 +448,7 @@ index 5a8ff01792..b28e35f18a 100644
  inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst, uint lane) {
    const float v = vals[lane];
    const bool bad = simd_any(!isfinite(v));
-@@ -129,30 +169,43 @@ inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst,
+@@ -129,30 +184,60 @@ inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst,
    dst[lane] = bfloat(qv);
  }
  
@@ -456,7 +471,7 @@ index 5a8ff01792..b28e35f18a 100644
 +    xoff[r] = (pairs[first + r] / a.topk) * k8;
    float a1[RP], a3[RP];
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) a1[r] = 0.0f, a3[r] = 0.0f;
-   for (uint g = c; g < G; g += 8u) {
+-  for (uint g = c; g < G; g += 8u) {
 -    const uint4 q1 = *(const device uint4*)(w1p + 16u * g);
 -    const uint4 q3 = *(const device uint4*)(w3p + 16u * g);
 -    const uchar s1 = w1s[g], s3 = w3s[g];
@@ -466,6 +481,26 @@ index 5a8ff01792..b28e35f18a 100644
 -    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
 -      a1[r] = xdec_scaled_fma(p1[r], s1, a1[r]);
 -      a3[r] = xdec_scaled_fma(p3[r], s3, a3[r]);
++  uint g = c;
++  if constexpr (RP == 1u) {
++    if (TF_CTL == 0) {
++      for (; g + 8u < G; g += 16u) {
++        const uint4 q1a = *(const device uint4*)(w1p + 16u * g);
++        const uint4 q3a = *(const device uint4*)(w3p + 16u * g);
++        const uint4 q1b = *(const device uint4*)(w1p + 16u * (g + 8u));
++        const uint4 q3b = *(const device uint4*)(w3p + 16u * (g + 8u));
++        const uchar s1a = w1s[g], s3a = w3s[g], s1b = w1s[g + 8u], s3b = w3s[g + 8u];
++        float p1[1], p3[1];
++        xdec_dot32_dual<1>(q1a, q3a, X4, xoff, g, p1, p3);
++        xdec_scaled_fma_multi<1>(p1, s1a, a1);
++        xdec_scaled_fma_multi<1>(p3, s3a, a3);
++        xdec_dot32_dual<1>(q1b, q3b, X4, xoff, g + 8u, p1, p3);
++        xdec_scaled_fma_multi<1>(p1, s1b, a1);
++        xdec_scaled_fma_multi<1>(p3, s3b, a3);
++      }
++    }
++  }
++  for (; g < G; g += 8u) {
 +    if (TF_CTL == 2 && g + 1u == G) continue;
 +    if constexpr (DUAL || RP <= 2u) {
 +      const uint4 q1 = *(const device uint4*)(w1p + 16u * g);
@@ -473,24 +508,22 @@ index 5a8ff01792..b28e35f18a 100644
 +      const uchar s1 = w1s[g], s3 = w3s[g];
 +      float p1[RP], p3[RP];
 +      xdec_dot32_dual<RP>(q1, q3, X4, xoff, g, p1, p3);
-+      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
-+        a1[r] = xdec_scaled_fma(p1[r], s1, a1[r]);
-+        a3[r] = xdec_scaled_fma(p3[r], s3, a3[r]);
-+      }
++      xdec_scaled_fma_multi<RP>(p1, s1, a1);
++      xdec_scaled_fma_multi<RP>(p3, s3, a3);
 +    } else {
 +      float p[RP];
 +      const uint4 q1 = *(const device uint4*)(w1p + 16u * g);
 +      const uchar s1 = w1s[g];
 +      xdec_dot32_multi<RP>(q1, X4, xoff, g, p);
-+      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) a1[r] = xdec_scaled_fma(p[r], s1, a1[r]);
++      xdec_scaled_fma_multi<RP>(p, s1, a1);
 +      const uint4 q3 = *(const device uint4*)(w3p + 16u * g);
 +      const uchar s3 = w3s[g];
 +      xdec_dot32_multi<RP>(q3, X4, xoff, g, p);
-+      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) a3[r] = xdec_scaled_fma(p[r], s3, a3[r]);
++      xdec_scaled_fma_multi<RP>(p, s3, a3);
      }
    }
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
-@@ -161,35 +214,91 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
+@@ -161,35 +246,91 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
    }
    threadgroup_barrier(mem_flags::mem_threadgroup);
    if (sg < RP) xdec_quant_row32(sm_v + sg * 32u, act + ulong(first + sg) * a.N + n0, lane);
@@ -599,7 +632,7 @@ index 5a8ff01792..b28e35f18a 100644
  template <int MT>
  inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device const uint* pairs,
                               device const float* rweights, device bfloat* act, threadgroup bfloat (&sm_x)[2][16 * 64],
-@@ -286,7 +395,7 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+@@ -286,7 +427,7 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
    if (tg.y >= nslots[0]) return;
    const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
@@ -608,7 +641,7 @@ index 5a8ff01792..b28e35f18a 100644
    const uint n0 = tg.x * 32u;
    if (n0 >= a.N) return;
    alignas(16) threadgroup bfloat sm_x[2][16 * 64];
-@@ -299,51 +408,102 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+@@ -299,51 +440,117 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
  template <uint RP>
  inline void xdec_down_multi(device const bfloat* act, XdecExpertPtrs w, device bfloat* out, constant XdecArgs& a,
                              uint first, uint n0, uint col, uint c) {
@@ -624,14 +657,31 @@ index 5a8ff01792..b28e35f18a 100644
 +    xoff[r] = (first + r) * k8;
    float acc[RP];
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = 0.0f;
-   for (uint g = c; g < G; g += 8u) {
+-  for (uint g = c; g < G; g += 8u) {
++  uint g = c;
++  if constexpr (RP == 1u) {
++    if (TF_CTL == 0) {
++      for (; g + 8u < G; g += 16u) {
++        const uint4 qa = *(const device uint4*)(wp + 16u * g);
++        const uint4 qb = *(const device uint4*)(wp + 16u * (g + 8u));
++        const uchar sa = ws[g], sb = ws[g + 8u];
++        float p[1];
++        xdec_dot32_multi<1>(qa, X4, xoff, g, p);
++        xdec_scaled_fma_multi<1>(p, sa, acc);
++        xdec_dot32_multi<1>(qb, X4, xoff, g + 8u, p);
++        xdec_scaled_fma_multi<1>(p, sb, acc);
++      }
++    }
++  }
++  for (; g < G; g += 8u) {
 +    if (TF_CTL == 2 && g + 1u == G) continue;
      const uint4 q = *(const device uint4*)(wp + 16u * g);
      const uchar s = ws[g];
      float p[RP];
 -    xdec_dot32_multi<RP>(q, xp, g, p);
+-    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = xdec_scaled_fma(p[r], s, acc[r]);
 +    xdec_dot32_multi<RP>(q, X4, xoff, g, p);
-     _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) acc[r] = xdec_scaled_fma(p[r], s, acc[r]);
++    xdec_scaled_fma_multi<RP>(p, s, acc);
    }
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
      const float v = xdec_sum8(acc[r]);
@@ -729,7 +779,120 @@ index 5a8ff01792..b28e35f18a 100644
  template <int MT>
  inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device bfloat* out,
                               threadgroup bfloat (&sm_w)[2][32 * 64], constant XdecArgs& a,
-@@ -414,7 +574,7 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+@@ -383,10 +590,16 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+         wnx = *(const device uint4*)(wp + (gnext + wg) * 16u);
+         snx = ws[gnext + wg];
+       }
+-      auto tA = tAct.slice<64, dynamic_extent>(int(s * 64u), 0);
+       tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW(sm_w[cur], dextents<int32_t, 2>(64, 32));
+-      if (s == 0u) op_mul.run(tA, tW, acc);
+-      else op_mac.run(tA, tW, acc);
++      if (nr == uint(MT)) {
++        auto tA = tAct.slice<64, MT>(int(s * 64u), 0);
++        if (s == 0u) op_mul.run(tA, tW, acc);
++        else op_mac.run(tA, tW, acc);
++      } else {
++        auto tA = tAct.slice<64, dynamic_extent>(int(s * 64u), 0);
++        if (s == 0u) op_mul.run(tA, tW, acc);
++        else op_mac.run(tA, tW, acc);
++      }
+       if (more) {
+         if (w_act) {
+           if (gnext + wg < G) xdec_stage32(sm_w[nxt] + tid * 32u, wnx, snx);
+@@ -406,7 +619,91 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+   }
+ }
+ 
+-// 128-thread (4-SG) direct-device act, double-buffered BK=64 NAX (8x32x64 if count<=8, else 16x32x64; 8 KiB).
++// 1-weight-pass 32-row down NAX (two MT=16 accumulators sharing double-buffered sm_w[2][32*64], 8 KiB TGSM -> 4 TGs/core).
++inline void xdec_dn_nax_body_r32(device const bfloat* act, XdecExpertPtrs w, device bfloat* out,
++                                 threadgroup bfloat (&sm_w)[2][32 * 64], constant XdecArgs& a,
++                                 uint first, uint count, uint n0, uint tid) {
++  using namespace mpp::tensor_ops;
++  const uint G = a.K / 32u, S = (G + 1u) / 2u, rowb = a.K / 2u;
++  const bool w_act = tid < 64u;
++  const uint wcol = tid >> 1u, wg = tid & 1u;
++  const device uchar* wp = w.w2p + ulong(n0 + wcol) * rowb;
++  const device uchar* ws = w.w2s + ulong(n0 + wcol) * G;
++
++  constexpr auto d_mul = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
++  constexpr auto d_mac =
++      matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<d_mul, execution_simdgroups<4>> op_mul;
++  matmul2d<d_mac, execution_simdgroups<4>> op_mac;
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW0(sm_w[0], dextents<int32_t, 2>(64, 32));
++
++  for (uint r0 = 0u; r0 < count; r0 += 32u) {
++    const uint nr = min(32u, count - r0);
++    if (nr <= 16u) {
++      xdec_dn_nax_body<16>(act, w, out, sm_w, a, first + r0, nr, n0, tid);
++      return;
++    }
++    const uint nr1 = nr - 16u;
++    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tAct0((device bfloat*)(act + ulong(first + r0) * a.K),
++                                                                     dextents<int32_t, 2>(int(a.K), 16));
++    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tAct1((device bfloat*)(act + ulong(first + r0 + 16u) * a.K),
++                                                                     dextents<int32_t, 2>(int(a.K), int(nr1)));
++    uint4 wnx = (w_act && wg < G) ? *(const device uint4*)(wp + wg * 16u) : uint4(0);
++    uchar snx = (w_act && wg < G) ? ws[wg] : 127u;
++    if (w_act) {
++      if (wg < G) xdec_stage32(sm_w[0] + tid * 32u, wnx, snx);
++      else xdec_zero32(sm_w[0] + tid * 32u);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    auto acc0 = op_mac.template get_destination_cooperative_tensor<decltype(tAct0), decltype(tW0), float>();
++    auto acc1 = op_mac.template get_destination_cooperative_tensor<decltype(tAct1), decltype(tW0), float>();
++    for (uint s = 0u; s < S; ++s) {
++      const uint cur = s & 1u, nxt = cur ^ 1u;
++      const bool more = (s + 1u) < S;
++      const uint gnext = (s + 1u) * 2u;
++      if (more && w_act && gnext + wg < G) {
++        wnx = *(const device uint4*)(wp + (gnext + wg) * 16u);
++        snx = ws[gnext + wg];
++      }
++      tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW(sm_w[cur], dextents<int32_t, 2>(64, 32));
++      auto tA0 = tAct0.slice<64, 16>(int(s * 64u), 0);
++      if (s == 0u) op_mul.run(tA0, tW, acc0);
++      else op_mac.run(tA0, tW, acc0);
++      if (nr1 == 16u) {
++        auto tA1 = tAct1.slice<64, 16>(int(s * 64u), 0);
++        if (s == 0u) op_mul.run(tA1, tW, acc1);
++        else op_mac.run(tA1, tW, acc1);
++      } else {
++        auto tA1 = tAct1.slice<64, dynamic_extent>(int(s * 64u), 0);
++        if (s == 0u) op_mul.run(tA1, tW, acc1);
++        else op_mac.run(tA1, tW, acc1);
++      }
++      if (more) {
++        if (w_act) {
++          if (gnext + wg < G) xdec_stage32(sm_w[nxt] + tid * 32u, wnx, snx);
++          else xdec_zero32(sm_w[nxt] + tid * 32u);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++      }
++    }
++
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc0.get_capacity(); ++i) {
++      if (!acc0.is_valid_element(i)) continue;
++      auto idx = acc0.get_multidimensional_index(i);
++      out[ulong(first + r0 + uint(idx[1])) * a.N + n0 + uint(idx[0])] = bfloat(acc0[i]);
++    }
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) {
++      if (!acc1.is_valid_element(i)) continue;
++      auto idx = acc1.get_multidimensional_index(i);
++      const uint row = uint(idx[1]);
++      if (row < nr1) out[ulong(first + r0 + 16u + row) * a.N + n0 + uint(idx[0])] = bfloat(acc1[i]);
++    }
++    if (r0 + 32u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++}
++
++// 128-thread (4-SG) direct-device act, double-buffered BK=64 NAX (8x32x64 if count<=8, 16x32x64 <=16, 1-pass r32 >16; 8 KiB).
+ [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_down_nax(
+     device const bfloat* act [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
+     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
+@@ -414,11 +711,12 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
    if (tg.y >= nslots[0]) return;
    const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
@@ -738,6 +901,12 @@ index 5a8ff01792..b28e35f18a 100644
    const uint n0 = tg.x * 32u;
    if (n0 >= a.N) return;
    alignas(16) threadgroup bfloat sm_w[2][32 * 64];
+   if (count <= 8u) xdec_dn_nax_body<8>(act, table[e], out, sm_w, a, first, count, n0, tid);
+-  else xdec_dn_nax_body<16>(act, table[e], out, sm_w, a, first, count, n0, tid);
++  else if (count <= 16u) xdec_dn_nax_body<16>(act, table[e], out, sm_w, a, first, count, n0, tid);
++  else xdec_dn_nax_body_r32(act, table[e], out, sm_w, a, first, count, n0, tid);
+ }
+ #endif
 diff --git a/zig/kernels/metal/deepseek_v41/markov.metal b/zig/kernels/metal/deepseek_v41/markov.metal
 index d82227fd5c..23f40661fe 100644
 --- a/zig/kernels/metal/deepseek_v41/markov.metal
@@ -893,10 +1062,10 @@ index 0000000000..1de3d80cc1
 +#endif
 diff --git a/zig/kernels/metal/deepseek_v41/mxfp4_nax_dec.metal b/zig/kernels/metal/deepseek_v41/mxfp4_nax_dec.metal
 new file mode 100644
-index 0000000000..588a09cbdd
+index 0000000000..85c0257f1c
 --- /dev/null
 +++ b/zig/kernels/metal/deepseek_v41/mxfp4_nax_dec.metal
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,538 @@
 +// DeepSeek V4.1 UE5M3 MXFP4 dense decode & prefill projections on Metal 4:
 +// - R = 1..2: 16-byte uint4 coalesced SIMT GEMV (c32s1 256T, c16s1 128T, dual wq_a+wkv)
 +// - R >= 3:   256T KS=8 Metal 4 NAX tensor-unit matmul2d (MT=8/16, batched tg.y, tiled tg.z, fused RoPE & actq, dual)
@@ -965,54 +1134,24 @@ index 0000000000..588a09cbdd
 +inline void mxfp4d_simt_col8(const device uint4* X, const device uint4* Wn, const device uchar* Sn,
 +                             uint groups, uint xstride4, uint r_base, uint R, uint c,
 +                             thread float (&acc)[RMAX]) {
-+  _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) acc[r] = 0.0f;
++  ulong xoff[RMAX];
++  _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
++    acc[r] = 0.0f;
++    xoff[r] = ulong(min(r_base + r, R - 1u)) * xstride4;
++  }
 +  uint g = c;
 +  for (; g + 8u < groups; g += 16u) {
 +    const uint4 wv0 = Wn[g], wv1 = Wn[g + 8u];
-+    const uchar sc0 = Sn[g], sc1 = Sn[g + 8u];
-+    float p0[RMAX], p1[RMAX];
-+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) { p0[r] = 0.0f; p1[r] = 0.0f; }
-+    _Pragma("clang loop unroll(full)") for (uint q = 0u; q < 4u; ++q) {
-+      const uint wd0 = wv0[q], wd1 = wv1[q];
-+      const float2 f00 = mxfp4d_pair(wd0 & 0xFFu), f01 = mxfp4d_pair((wd0 >> 8u) & 0xFFu);
-+      const float2 f02 = mxfp4d_pair((wd0 >> 16u) & 0xFFu), f03 = mxfp4d_pair((wd0 >> 24u) & 0xFFu);
-+      const float2 f10 = mxfp4d_pair(wd1 & 0xFFu), f11 = mxfp4d_pair((wd1 >> 8u) & 0xFFu);
-+      const float2 f12 = mxfp4d_pair((wd1 >> 16u) & 0xFFu), f13 = mxfp4d_pair((wd1 >> 24u) & 0xFFu);
-+      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
-+        const uint rr = min(r_base + r, R - 1u);
-+        const uint4 xv0 = X[ulong(rr) * xstride4 + 4u * g + q];
-+        const uint4 xv1 = X[ulong(rr) * xstride4 + 4u * (g + 8u) + q];
-+        const float2 a00 = float2(as_type<bfloat2>(xv0.x)), a01 = float2(as_type<bfloat2>(xv0.y));
-+        const float2 a02 = float2(as_type<bfloat2>(xv0.z)), a03 = float2(as_type<bfloat2>(xv0.w));
-+        const float2 a10 = float2(as_type<bfloat2>(xv1.x)), a11 = float2(as_type<bfloat2>(xv1.y));
-+        const float2 a12 = float2(as_type<bfloat2>(xv1.z)), a13 = float2(as_type<bfloat2>(xv1.w));
-+        p0[r] = fma(a00.x, f00.x, fma(a00.y, f00.y, p0[r]));
-+        p0[r] = fma(a01.x, f01.x, fma(a01.y, f01.y, p0[r]));
-+        p0[r] = fma(a02.x, f02.x, fma(a02.y, f02.y, p0[r]));
-+        p0[r] = fma(a03.x, f03.x, fma(a03.y, f03.y, p0[r]));
-+        p1[r] = fma(a10.x, f10.x, fma(a10.y, f10.y, p1[r]));
-+        p1[r] = fma(a11.x, f11.x, fma(a11.y, f11.y, p1[r]));
-+        p1[r] = fma(a12.x, f12.x, fma(a12.y, f12.y, p1[r]));
-+        p1[r] = fma(a13.x, f13.x, fma(a13.y, f13.y, p1[r]));
-+      }
-+    }
-+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
-+      acc[r] = mxfp4d_scaled_fma(p0[r], sc0, acc[r]);
-+      acc[r] = mxfp4d_scaled_fma(p1[r], sc1, acc[r]);
-+    }
-+  }
-+  for (; g < groups; g += 8u) {
-+    const uint4 wv = Wn[g];
-+    const uchar sc = Sn[g];
++    const float s0 = mxfp4d_scale(Sn[g]), s1 = mxfp4d_scale(Sn[g + 8u]);
 +    float p[RMAX];
 +    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) p[r] = 0.0f;
 +    _Pragma("clang loop unroll(full)") for (uint q = 0u; q < 4u; ++q) {
-+      const uint word = wv[q];
-+      const float2 f0 = mxfp4d_pair(word & 0xFFu), f1 = mxfp4d_pair((word >> 8u) & 0xFFu);
-+      const float2 f2 = mxfp4d_pair((word >> 16u) & 0xFFu), f3 = mxfp4d_pair((word >> 24u) & 0xFFu);
++      const uint wd = wv0[q];
++      const float2 f0 = mxfp4d_pair(wd & 0xFFu), f1 = mxfp4d_pair((wd >> 8u) & 0xFFu);
++      const float2 f2 = mxfp4d_pair((wd >> 16u) & 0xFFu), f3 = mxfp4d_pair((wd >> 24u) & 0xFFu);
++      const uint go = 4u * g + q;
 +      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
-+        const uint rr = min(r_base + r, R - 1u);
-+        const uint4 xv = X[ulong(rr) * xstride4 + 4u * g + q];
++        const uint4 xv = X[xoff[r] + go];
 +        const float2 a0 = float2(as_type<bfloat2>(xv.x)), a1 = float2(as_type<bfloat2>(xv.y));
 +        const float2 a2 = float2(as_type<bfloat2>(xv.z)), a3 = float2(as_type<bfloat2>(xv.w));
 +        p[r] = fma(a0.x, f0.x, fma(a0.y, f0.y, p[r]));
@@ -1021,8 +1160,46 @@ index 0000000000..588a09cbdd
 +        p[r] = fma(a3.x, f3.x, fma(a3.y, f3.y, p[r]));
 +      }
 +    }
-+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r)
-+      acc[r] = mxfp4d_scaled_fma(p[r], sc, acc[r]);
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) acc[r] = fma(p[r], s0, acc[r]);
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) p[r] = 0.0f;
++    _Pragma("clang loop unroll(full)") for (uint q = 0u; q < 4u; ++q) {
++      const uint wd = wv1[q];
++      const float2 f0 = mxfp4d_pair(wd & 0xFFu), f1 = mxfp4d_pair((wd >> 8u) & 0xFFu);
++      const float2 f2 = mxfp4d_pair((wd >> 16u) & 0xFFu), f3 = mxfp4d_pair((wd >> 24u) & 0xFFu);
++      const uint go = 4u * (g + 8u) + q;
++      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
++        const uint4 xv = X[xoff[r] + go];
++        const float2 a0 = float2(as_type<bfloat2>(xv.x)), a1 = float2(as_type<bfloat2>(xv.y));
++        const float2 a2 = float2(as_type<bfloat2>(xv.z)), a3 = float2(as_type<bfloat2>(xv.w));
++        p[r] = fma(a0.x, f0.x, fma(a0.y, f0.y, p[r]));
++        p[r] = fma(a1.x, f1.x, fma(a1.y, f1.y, p[r]));
++        p[r] = fma(a2.x, f2.x, fma(a2.y, f2.y, p[r]));
++        p[r] = fma(a3.x, f3.x, fma(a3.y, f3.y, p[r]));
++      }
++    }
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) acc[r] = fma(p[r], s1, acc[r]);
++  }
++  for (; g < groups; g += 8u) {
++    const uint4 wv = Wn[g];
++    const float sc = mxfp4d_scale(Sn[g]);
++    float p[RMAX];
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) p[r] = 0.0f;
++    _Pragma("clang loop unroll(full)") for (uint q = 0u; q < 4u; ++q) {
++      const uint word = wv[q];
++      const float2 f0 = mxfp4d_pair(word & 0xFFu), f1 = mxfp4d_pair((word >> 8u) & 0xFFu);
++      const float2 f2 = mxfp4d_pair((word >> 16u) & 0xFFu), f3 = mxfp4d_pair((word >> 24u) & 0xFFu);
++      const uint go = 4u * g + q;
++      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) {
++        const uint4 xv = X[xoff[r] + go];
++        const float2 a0 = float2(as_type<bfloat2>(xv.x)), a1 = float2(as_type<bfloat2>(xv.y));
++        const float2 a2 = float2(as_type<bfloat2>(xv.z)), a3 = float2(as_type<bfloat2>(xv.w));
++        p[r] = fma(a0.x, f0.x, fma(a0.y, f0.y, p[r]));
++        p[r] = fma(a1.x, f1.x, fma(a1.y, f1.y, p[r]));
++        p[r] = fma(a2.x, f2.x, fma(a2.y, f2.y, p[r]));
++        p[r] = fma(a3.x, f3.x, fma(a3.y, f3.y, p[r]));
++      }
++    }
++    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RMAX; ++r) acc[r] = fma(p[r], sc, acc[r]);
 +  }
 +}
 +
@@ -1107,6 +1284,46 @@ index 0000000000..588a09cbdd
 +  }
 +}
 +
++template <typename T>
++inline void mxfp4d_nax32_epilogue(const threadgroup float* red, uint rh, uint nr, uint r_base, uint N, uint n0,
++                                  uint ystride, uint rope_head, uint rope_positions, uint actq, const device int* P,
++                                  const device float* CS, device T* Y, uint tid) {
++  for (uint o = tid; o < nr * 32u; o += 256u) {
++    const uint lr = o >> 5u, c = o & 31u;
++    const uint rr = r_base + lr, n = n0 + c;
++    const float v = ((red[(0u * rh + lr) * 32u + c] + red[(1u * rh + lr) * 32u + c]) +
++                     (red[(2u * rh + lr) * 32u + c] + red[(3u * rh + lr) * 32u + c])) +
++                    ((red[(4u * rh + lr) * 32u + c] + red[(5u * rh + lr) * 32u + c]) +
++                     (red[(6u * rh + lr) * 32u + c] + red[(7u * rh + lr) * 32u + c]));
++    if (actq != 0u) {
++      const float vb = (n < N) ? float(bfloat(v)) : 0.0f;
++      const bfloat qv = mxfp4d_actq32(vb);
++      if (n < N) Y[ulong(rr) * ystride + n] = T(qv);
++    } else if (rope_head != 0u) {
++      const float vr = float(bfloat(v));
++      const float partner = simd_shuffle_xor(vr, ushort(1u));
++      if (n < N) {
++        const uint hd = n % rope_head;
++        const uint off = rope_head - 64u;
++        if (hd < off) {
++          Y[ulong(rr) * ystride + n] = T(vr);
++        } else {
++          const int pos = P[rr];
++          if (pos >= 0 && uint(pos) < rope_positions) {
++            const uint pr = (hd - off) >> 1u;
++            const float cs = CS[ulong(pos) * 64u + pr];
++            const float sn = CS[ulong(pos) * 64u + 32u + pr];
++            const float rot = ((n & 1u) == 0u) ? (vr * cs - partner * sn) : (partner * sn + vr * cs);
++            Y[ulong(rr) * ystride + n] = T(rot);
++          }
++        }
++      }
++    } else if (n < N) {
++      Y[ulong(rr) * ystride + n] = T(v);
++    }
++  }
++}
++
 +// 256T KS=8 Metal 4 NAX32 cooperative-tensor matmul2d (MT=8 or MT=16, 16 KiB TGSM -> 2 TGs/core).
 +template <int MT, typename T>
 +inline void mxfp4d_nax32_body(const device bfloat* X, const device uint4* W_u4, const device uchar* S, device T* Y,
@@ -1168,41 +1385,115 @@ index 0000000000..588a09cbdd
 +    for (uint o = lane; o < nr * 32u; o += 32u) red[sg * RH * 32u + o] = 0.0f;
 +  }
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
++  mxfp4d_nax32_epilogue<T>(red, RH, nr, r_base, N, n0, ystride, rope_head, rope_positions, actq, P, CS, Y, tid);
++}
 +
-+  for (uint o = tid; o < nr * 32u; o += 256u) {
-+    const uint lr = o >> 5u, c = o & 31u;
-+    const uint rr = r_base + lr, n = n0 + c;
-+    const float v = ((red[(0u * RH + lr) * 32u + c] + red[(1u * RH + lr) * 32u + c]) +
-+                     (red[(2u * RH + lr) * 32u + c] + red[(3u * RH + lr) * 32u + c])) +
-+                    ((red[(4u * RH + lr) * 32u + c] + red[(5u * RH + lr) * 32u + c]) +
-+                     (red[(6u * RH + lr) * 32u + c] + red[(7u * RH + lr) * 32u + c]));
-+    if (actq != 0u) {
-+      const float vb = (n < N) ? float(bfloat(v)) : 0.0f;
-+      const bfloat qv = mxfp4d_actq32(vb);
-+      if (n < N) Y[ulong(rr) * ystride + n] = T(qv);
-+    } else if (rope_head != 0u) {
-+      const float vr = float(bfloat(v));
-+      const float partner = simd_shuffle_xor(vr, ushort(1u));
-+      if (n < N) {
-+        const uint hd = n % rope_head;
-+        const uint off = rope_head - 64u;
-+        if (hd < off) {
-+          Y[ulong(rr) * ystride + n] = T(vr);
-+        } else {
-+          const int pos = P[rr];
-+          if (pos >= 0 && uint(pos) < rope_positions) {
-+            const uint pr = (hd - off) >> 1u;
-+            const float cs = CS[ulong(pos) * 64u + pr];
-+            const float sn = CS[ulong(pos) * 64u + 32u + pr];
-+            const float rot = ((n & 1u) == 0u) ? (vr * cs - partner * sn) : (partner * sn + vr * cs);
-+            Y[ulong(rr) * ystride + n] = T(rot);
-+          }
-+        }
++// 1-weight-pass 32-row tile (two MT=16 accumulators sharing wt[8][32*32], 16 KiB TGSM -> 2 TGs/core).
++template <typename T>
++inline void mxfp4d_nax32_r32_body(const device bfloat* X, const device uint4* W_u4, const device uchar* S, device T* Y,
++                                  uint K, uint N, uint nr, uint r_base, uint n0, uint xstride, uint ystride,
++                                  uint rope_head, uint rope_positions, uint actq, const device int* P,
++                                  const device float* CS, uint tid, uint sg, uint lane,
++                                  threadgroup bfloat (&wt)[8][32u * 32u]) {
++  using namespace mpp::tensor_ops;
++  const uint nr0 = min(16u, nr);
++  const uint nr1 = (nr > 16u) ? (nr - 16u) : 0u;
++  if (nr1 == 0u) {
++    mxfp4d_nax32_body<16, T>(X, W_u4, S, Y, K, N, nr0, r_base, n0, xstride, ystride,
++                             rope_head, rope_positions, actq, P, CS, tid, sg, lane, wt);
++    return;
++  }
++  const uint groups = K >> 5u;
++  const bool valid_col = (n0 + lane) < N;
++  const uint wcol = valid_col ? (n0 + lane) : n0;
++  const device uint4* Wl = W_u4 + ulong(wcol) * groups;
++  const device uchar* Sl = S + ulong(wcol) * groups;
++  threadgroup bfloat* dst = wt[sg] + lane * 32u;
++
++  constexpr auto d_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++  constexpr auto d_mac = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<d_mul, execution_simdgroup> op_mul;
++  matmul2d<d_mac, execution_simdgroup> op_mac;
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> xt0((device bfloat*)X, dextents<int32_t, 2>(int(xstride), 16));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> xt1((device bfloat*)(X + 16ul * xstride), dextents<int32_t, 2>(int(xstride), int(nr1)));
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tb(wt[sg], dextents<int32_t, 2>(32, 32));
++  auto acc0 = op_mac.template get_destination_cooperative_tensor<decltype(xt0), decltype(tb), float>();
++  auto acc1 = op_mac.template get_destination_cooperative_tensor<decltype(xt1), decltype(tb), float>();
++
++  if (sg < groups) {
++    uint4 wv = Wl[sg];
++    uchar sc = valid_col ? Sl[sg] : 0u;
++    for (uint g = sg; g < groups; g += 8u) {
++      mxfp4d_stage32(dst, wv, sc);
++      const uint gn = g + 8u;
++      if (gn < groups) {
++        wv = Wl[gn];
++        sc = valid_col ? Sl[gn] : 0u;
 +      }
-+    } else if (n < N) {
-+      Y[ulong(rr) * ystride + n] = T(v);
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++      auto xg0 = xt0.slice<32, 16>(int(g * 32u), 0);
++      if (g == sg) op_mul.run(xg0, tb, acc0);
++      else op_mac.run(xg0, tb, acc0);
++      if (nr1 == 16u) {
++        auto xg1 = xt1.slice<32, 16>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(xg1, tb, acc1);
++        else op_mac.run(xg1, tb, acc1);
++      } else {
++        auto xg1 = xt1.slice<32, dynamic_extent>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(xg1, tb, acc1);
++        else op_mac.run(xg1, tb, acc1);
++      }
++      if (gn < groups) simdgroup_barrier(mem_flags::mem_threadgroup);
 +    }
 +  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  threadgroup float* red = (threadgroup float*)&wt[0][0];
++  if (sg < groups) {
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc0.get_capacity(); ++i) {
++      if (!acc0.is_valid_element(i)) continue;
++      auto idx = acc0.get_multidimensional_index(i);
++      red[(sg * 16u + uint(idx[1])) * 32u + uint(idx[0])] = acc0[i];
++    }
++  } else {
++    for (uint o = lane; o < 16u * 32u; o += 32u) red[sg * 16u * 32u + o] = 0.0f;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  mxfp4d_nax32_epilogue<T>(red, 16u, 16u, r_base, N, n0, ystride, rope_head, rope_positions, actq, P, CS, Y, tid);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (sg < groups) {
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) {
++      if (!acc1.is_valid_element(i)) continue;
++      auto idx = acc1.get_multidimensional_index(i);
++      const uint r = uint(idx[1]);
++      if (r < nr1) red[(sg * 16u + r) * 32u + uint(idx[0])] = acc1[i];
++    }
++  } else {
++    for (uint o = lane; o < nr1 * 32u; o += 32u) red[sg * 16u * 32u + o] = 0.0f;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  mxfp4d_nax32_epilogue<T>(red, 16u, nr1, r_base + 16u, N, n0, ystride, rope_head, rope_positions, actq, P, CS, Y, tid);
++}
++
++template <typename T>
++[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_mxfp4_nax32_r32(
++    const device uchar* X0 [[buffer(0)]], const device uchar* W0 [[buffer(1)]],
++    const device uchar* S0 [[buffer(2)]], device uchar* Y0 [[buffer(3)]],
++    constant TfDsv41Mxfp4DecArgs& a [[buffer(4)]], const device int* P [[buffer(5)]],
++    const device float* CS [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  const uint n0 = tg.x * 32u, r_base = tg.z * 32u;
++  if (n0 >= a.N || r_base >= a.R) return;
++  const uint nr = min(32u, a.R - r_base);
++  const uint xstride = (a.x_stride != 0u) ? a.x_stride : a.K;
++  const uint ystride = (a.y_stride != 0u) ? a.y_stride : a.N;
++  alignas(16) threadgroup bfloat wt[8][32u * 32u];
++  mxfp4d_nax32_r32_body<T>((const device bfloat*)(X0 + long(tg.y) * a.xs) + ulong(r_base) * xstride,
++                           (const device uint4*)(W0 + long(tg.y) * a.ws), S0 + long(tg.y) * a.ss,
++                           (device T*)(Y0 + long(tg.y) * a.ys), a.K, a.N, nr, r_base, n0, xstride, ystride,
++                           a.rope_head, a.rope_positions, a.actq, P, CS, tid, sg, lane, wt);
 +}
 +
 +template <int MT, typename T>
@@ -1276,6 +1567,24 @@ index 0000000000..588a09cbdd
 +                                a.K, N, nr, r_base, n0, a.K, N, 0u, 0u, 0u, nullptr, nullptr, tid, sg, lane, wt);
 +}
 +
++[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_mxfp4_dual_nax32_r32(
++    const device bfloat* X [[buffer(0)]], const device uint4* W1 [[buffer(1)]],
++    const device uchar* S1 [[buffer(2)]], device bfloat* Y1 [[buffer(3)]],
++    const device uint4* W2 [[buffer(4)]], const device uchar* S2 [[buffer(5)]],
++    device bfloat* Y2 [[buffer(6)]], constant TfDsv41Mxfp4DualArgs& a [[buffer(7)]],
++    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint gcol0 = tg.x * 32u, r_base = tg.z * 32u;
++  if (gcol0 >= a.N1 + a.N2 || r_base >= a.R) return;
++  const bool second = gcol0 >= a.N1;
++  const uint n0 = second ? (gcol0 - a.N1) : gcol0;
++  const uint N = second ? a.N2 : a.N1;
++  const uint nr = min(32u, a.R - r_base);
++  alignas(16) threadgroup bfloat wt[8][32u * 32u];
++  mxfp4d_nax32_r32_body<bfloat>(X + ulong(r_base) * a.K, second ? W2 : W1, second ? S2 : S1, second ? Y2 : Y1,
++                                a.K, N, nr, r_base, n0, a.K, N, 0u, 0u, 0u, nullptr, nullptr, tid, sg, lane, wt);
++}
++
 +#define TF_MXFP4_SIMT_INST(R) \
 +  template [[host_name("tf_dsv41_mxfp4_c32s1_r" #R "_f32")]] [[kernel]] decltype(tf_dsv41_mxfp4_fast_mr<float, R, 8>) tf_dsv41_mxfp4_fast_mr<float, R, 8>; \
 +  template [[host_name("tf_dsv41_mxfp4_c32s1_r" #R "_bf16")]] [[kernel]] decltype(tf_dsv41_mxfp4_fast_mr<bfloat, R, 8>) tf_dsv41_mxfp4_fast_mr<bfloat, R, 8>; \
@@ -1290,15 +1599,17 @@ index 0000000000..588a09cbdd
 +template [[host_name("tf_dsv41_mxfp4_nax32_r8_bf16")]] [[kernel]] decltype(tf_dsv41_mxfp4_nax32<8, bfloat>) tf_dsv41_mxfp4_nax32<8, bfloat>;
 +template [[host_name("tf_dsv41_mxfp4_nax32_r16_f32")]] [[kernel]] decltype(tf_dsv41_mxfp4_nax32<16, float>) tf_dsv41_mxfp4_nax32<16, float>;
 +template [[host_name("tf_dsv41_mxfp4_nax32_r16_bf16")]] [[kernel]] decltype(tf_dsv41_mxfp4_nax32<16, bfloat>) tf_dsv41_mxfp4_nax32<16, bfloat>;
++template [[host_name("tf_dsv41_mxfp4_nax32_r32_f32")]] [[kernel]] decltype(tf_dsv41_mxfp4_nax32_r32<float>) tf_dsv41_mxfp4_nax32_r32<float>;
++template [[host_name("tf_dsv41_mxfp4_nax32_r32_bf16")]] [[kernel]] decltype(tf_dsv41_mxfp4_nax32_r32<bfloat>) tf_dsv41_mxfp4_nax32_r32<bfloat>;
 +template [[host_name("tf_dsv41_mxfp4_dual_nax32_r8")]] [[kernel]] decltype(tf_dsv41_mxfp4_dual_nax32<8>) tf_dsv41_mxfp4_dual_nax32<8>;
 +template [[host_name("tf_dsv41_mxfp4_dual_nax32_r16")]] [[kernel]] decltype(tf_dsv41_mxfp4_dual_nax32<16>) tf_dsv41_mxfp4_dual_nax32<16>;
 +#endif
 diff --git a/zig/kernels/metal/deepseek_v41/route_turbo.metal b/zig/kernels/metal/deepseek_v41/route_turbo.metal
 new file mode 100644
-index 0000000000..05249ec587
+index 0000000000..024b8aa141
 --- /dev/null
 +++ b/zig/kernels/metal/deepseek_v41/route_turbo.metal
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,457 @@
 +// DeepSeek V4.1 0-ULP 256-thread parallel-softplus router gate+plan kernel (appended to route.metal).
 +#if TF_DSV41_E <= 512
 +#ifndef TF_DSV41_TOPP_ON
@@ -1381,8 +1692,7 @@ index 0000000000..05249ec587
 +            for (int i = 0; i < topk; ++i) {
 +                const uint eid = m.ids[t * uint(topk) + uint(i)];
 +                const bool free_rider = eid < uint(TF_DSV41_E) &&
-+                    (atomic_load_explicit(&m.cursor[eid], memory_order_relaxed) != 0u ||
-+                     (rnk[i] < 4 && atomic_load_explicit(&m.count[eid], memory_order_relaxed) >= 2u));
++                    (atomic_load_explicit(&m.cursor[eid], memory_order_relaxed) != 0u);
 +                keep[i] = core_keep[i] || free_rider;
 +                nk += keep[i] ? 1 : 0;
 +                if (keep[i]) ks += rw[i];
@@ -1425,10 +1735,85 @@ index 0000000000..05249ec587
 +    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 +    threadgroup Dsv41PlanTgTurbo m;
 +    threadgroup uint last[1];
-+    const uint col_groups = (TF_DSV41_E + 7u) / 8u;
-+    const uint col = (g % col_groups) * 8u + sg, k = ga.k;
++    const uint row_groups = (uint(a.rows) + ga.rows_group - 1u) / ga.rows_group;
++    const uint col_groups = ng / max(row_groups, 1u);
++    const bool split4 = (TF_DSV41_TOPP_ON != 0 && TF_GCTL == 0 && (ga.k & 7u) == 0u && col_groups == (TF_DSV41_E + 3u) / 4u);
++    const uint col = split4 ? ((g % col_groups) * 4u + (sg >> 1u)) : ((g % col_groups) * 8u + sg);
++    const uint k = ga.k;
 +    const int rlo = int((g / col_groups) * ga.rows_group), rhi = min(a.rows, rlo + int(ga.rows_group));
-+    if (col < uint(TF_DSV41_E) && k > 0u) {
++    if (split4 && k > 0u) {
++        const uint k8 = k >> 3u;
++        const uint half_sg = sg & 1u;
++        const uint ex_loc = sg >> 1u;
++        threadgroup float* sg_red = (threadgroup float*)m.ids;
++        const device uint4* w8 = (const device uint4*)(GW + ulong(min(col, uint(TF_DSV41_E - 1))) * k);
++        for (int r0 = rlo; r0 < rhi; r0 += 8) {
++            const int rn = min(8, rhi - r0);
++            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++            if (col < uint(TF_DSV41_E)) {
++                if (rn == 1) {
++                    const device uint4* x8 = (const device uint4*)(X + ulong(r0) * k);
++                    float a0 = 0.0f;
++                    uint i = half_sg * 32u + lane;
++                    for (; i + 64u < k8; i += 128u) {
++                        const uint4 wv0 = w8[i], wv1 = w8[i + 64u];
++                        const uint4 xv0 = x8[i], xv1 = x8[i + 64u];
++                        a0 += dot(float4(as_type<bfloat4>(xv0.xy)), float4(as_type<bfloat4>(wv0.xy))) +
++                              dot(float4(as_type<bfloat4>(xv0.zw)), float4(as_type<bfloat4>(wv0.zw)));
++                        a0 += dot(float4(as_type<bfloat4>(xv1.xy)), float4(as_type<bfloat4>(wv1.xy))) +
++                              dot(float4(as_type<bfloat4>(xv1.zw)), float4(as_type<bfloat4>(wv1.zw)));
++                    }
++                    for (; i < k8; i += 64u) {
++                        const uint4 wv = w8[i], xv = x8[i];
++                        a0 += dot(float4(as_type<bfloat4>(xv.xy)), float4(as_type<bfloat4>(wv.xy))) +
++                              dot(float4(as_type<bfloat4>(xv.zw)), float4(as_type<bfloat4>(wv.zw)));
++                    }
++                    for (ushort q = 1; q < 32; q *= 2) a0 += simd_shuffle_xor(a0, q);
++                    acc[0] = a0;
++                } else {
++                    const device uint4* xr[8];
++                    for (int r = 0; r < 8; ++r) xr[r] = (const device uint4*)(X + ulong(r0 + min(r, rn - 1)) * k);
++                    uint i = half_sg * 32u + lane;
++                    for (; i + 64u < k8; i += 128u) {
++                        const uint4 wv0 = w8[i], wv1 = w8[i + 64u];
++                        const float4 wl0 = float4(as_type<bfloat4>(wv0.xy)), wh0 = float4(as_type<bfloat4>(wv0.zw));
++                        const float4 wl1 = float4(as_type<bfloat4>(wv1.xy)), wh1 = float4(as_type<bfloat4>(wv1.zw));
++                        for (int r = 0; r < rn; ++r) {
++                            const uint4 xv0 = xr[r][i], xv1 = xr[r][i + 64u];
++                            acc[r] += dot(float4(as_type<bfloat4>(xv0.xy)), wl0) + dot(float4(as_type<bfloat4>(xv0.zw)), wh0) +
++                                      dot(float4(as_type<bfloat4>(xv1.xy)), wl1) + dot(float4(as_type<bfloat4>(xv1.zw)), wh1);
++                        }
++                    }
++                    for (; i < k8; i += 64u) {
++                        const uint4 wv = w8[i];
++                        const float4 wl = float4(as_type<bfloat4>(wv.xy)), wh = float4(as_type<bfloat4>(wv.zw));
++                        for (int r = 0; r < rn; ++r) {
++                            const uint4 xv = xr[r][i];
++                            acc[r] += dot(float4(as_type<bfloat4>(xv.xy)), wl) + dot(float4(as_type<bfloat4>(xv.zw)), wh);
++                        }
++                    }
++                    for (int r = 0; r < rn; ++r) {
++                        float v = acc[r];
++                        for (ushort q = 1; q < 32; q *= 2) v += simd_shuffle_xor(v, q);
++                        acc[r] = v;
++                    }
++                }
++            }
++            if (lane == 0u) {
++                for (int r = 0; r < rn; ++r) sg_red[(ex_loc * 2u + half_sg) * 8u + uint(r)] = acc[r];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (half_sg == 0u && lane == 0u && col < uint(TF_DSV41_E)) {
++                for (int r = 0; r < rn; ++r) {
++                    const float v = sg_red[(ex_loc * 2u) * 8u + uint(r)] + sg_red[(ex_loc * 2u + 1u) * 8u + uint(r)];
++                    const float sv = metal::precise::sqrt(tf_dsv41_softplus(v));
++                    atomic_store_explicit((device atomic_uint*)(LOGITS + size_t(r0 + r) * TF_DSV41_E + col),
++                                          as_type<uint>(sv), memory_order_relaxed);
++                }
++            }
++            if (r0 + 8 < rhi) threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    } else if (col < uint(TF_DSV41_E) && k > 0u) {
 +        const device bfloat* w = GW + ulong(col) * k;
 +        if (TF_DSV41_TOPP_ON != 0 && TF_GCTL == 0 && (k & 7u) == 0u) {
 +            const uint k8 = k >> 3u;
@@ -1997,7 +2382,7 @@ index f8b79b59c6..b6e6b7fb36 100644
 +    .{ .name = "dsv41 route drafter gate plan turbo tf_dsv41_route_gate_plan_turbo", .threads = 256, .tg_memory = 2384, .reserved = 256 },
  };
 diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
-index 1e09d26611..a3f50d7c5a 100644
+index 1e09d26611..d24b4388ee 100644
 --- a/zig/src/families/deepseek_v41/draft/depth.zig
 +++ b/zig/src/families/deepseek_v41/draft/depth.zig
 @@ -159,7 +159,17 @@ pub const Depth = struct {
@@ -2019,7 +2404,17 @@ index 1e09d26611..a3f50d7c5a 100644
      }
  
      pub fn state(d: *Depth, slot: u32) !*Slot {
-@@ -386,25 +396,34 @@ pub const Depth = struct {
+@@ -342,7 +352,8 @@ pub const Depth = struct {
+         if (forespark) {
+             const n_win = asks.len + other_windows;
+             const fixed_ms = d.costs.draft + d.costs.slot * @as(f64, @floatFromInt(n_win -| 1));
+-            _ = try joint.allocateForeSpark(d.gpa, slots, others, d.costs, fixed_ms, d.set.max_rows, 0.35, ks);
++            const blend: f64 = if (d.set.exact_tree_rows) 0.0 else 0.35;
++            _ = try joint.allocateForeSpark(d.gpa, slots, others, d.costs, fixed_ms, d.set.max_rows, blend, ks);
+         } else {
+             const r = d.jointRate(asks.len + other_windows);
+             if (two) {
+@@ -386,25 +397,34 @@ pub const Depth = struct {
  
      /// `chooseTree` parameterized by whether the slot's sampling regime is stochastic (T>0).
      pub fn chooseTreeFor(d: *Depth, slot: u32, conf: []const f64, most: usize, sibs: []const f64, alone: bool, first: ?u32, dup: tree.Dup, sib_rows: usize, is_sampled: bool) !TreeChoice {
@@ -2061,7 +2456,7 @@ index 1e09d26611..a3f50d7c5a 100644
              out.lens = @splat(0);
          }
          if (out.lens[0] + out.lens[1] + out.lens[2] > 0) st.ms = p.ms + d.costs.draft;
-@@ -452,16 +471,23 @@ pub const Depth = struct {
+@@ -452,16 +472,23 @@ pub const Depth = struct {
      }
  };
  
@@ -2091,7 +2486,7 @@ index 1e09d26611..a3f50d7c5a 100644
          while (lim[j] < sib_rows and sp > 0.0) : (lim[j] += 1) {
              if (lim[j] > 0) sp *= if (lim[j] - 1 < cont.len) cont[lim[j] - 1] else 0.0;
              if (sp <= 0.0) break;
-@@ -471,16 +497,19 @@ fn planExactRows(qm: []const f64, sibs: []const f64, cont: []const f64, verify:
+@@ -471,16 +498,19 @@ fn planExactRows(qm: []const f64, sibs: []const f64, cont: []const f64, verify:
      var out: tree.Plan = .{ .k = 0, .lens = @splat(0), .ms = 0.0, .expected = 0.0 };
      var best_s = -std.math.inf(f64);
      const per_sib = slot_ms + dup.ms;
@@ -2646,7 +3041,7 @@ index b39c64c9ee..7bd6bd6bd5 100644
 +    return false;
  }
 diff --git a/zig/src/families/deepseek_v41/metal/boot.zig b/zig/src/families/deepseek_v41/metal/boot.zig
-index 8f1ce06c5b..6ed51f3a30 100644
+index 8f1ce06c5b..78d145831d 100644
 --- a/zig/src/families/deepseek_v41/metal/boot.zig
 +++ b/zig/src/families/deepseek_v41/metal/boot.zig
 @@ -146,7 +146,9 @@ pub const Boot = struct {
@@ -2703,7 +3098,7 @@ index 8f1ce06c5b..6ed51f3a30 100644
 +            @intFromFloat(@round(std.math.clamp(tv, 0.0, 1.0) * 1000.0))
 +        else
 +            0;
-+        h.update(&.{ @intFromBool(drafts), dense_m, head_m, nax_m, @truncate(topp_q), @truncate(topp_q >> 8), 11 });
++        h.update(&.{ @intFromBool(drafts), dense_m, head_m, nax_m, @truncate(topp_q), @truncate(topp_q >> 8), 17 });
          if (bound) |bn| {
              const cfg_bytes = try bn.readConfig(a);
              defer a.free(cfg_bytes);
@@ -2725,7 +3120,7 @@ index 8f1ce06c5b..6ed51f3a30 100644
                  return .{ .a = b.a, .host = &b.eng, .source = b.st_rows.?.source(), .stats = &b.st_rows.?.stats };
              },
 diff --git a/zig/src/families/deepseek_v41/metal/calib.zig b/zig/src/families/deepseek_v41/metal/calib.zig
-index d6630c438a..c9be6c58b3 100644
+index 56d869b530..6983f484b8 100644
 --- a/zig/src/families/deepseek_v41/metal/calib.zig
 +++ b/zig/src/families/deepseek_v41/metal/calib.zig
 @@ -110,7 +110,10 @@ const Held = struct {
@@ -2939,7 +3334,7 @@ index 52371df5b5..368b4e71fd 100644
  
  /// LM head on LBF11 weights: 8-SG launches of at most 8 rows, one tree a row at any row count (#11182).
 diff --git a/zig/src/families/deepseek_v41/metal/dspark.zig b/zig/src/families/deepseek_v41/metal/dspark.zig
-index 775475fba2..76863d5745 100644
+index 775475fba2..5187db18d3 100644
 --- a/zig/src/families/deepseek_v41/metal/dspark.zig
 +++ b/zig/src/families/deepseek_v41/metal/dspark.zig
 @@ -146,7 +146,8 @@ pub const Pass = struct {
@@ -2952,19 +3347,53 @@ index 775475fba2..76863d5745 100644
          }
          x.resident = x.holdResident();
          return x;
-@@ -367,9 +368,9 @@ pub const Pass = struct {
+@@ -212,10 +213,11 @@ pub const Pass = struct {
+         return x.adapt.blockOf(slot, x.opt.narrow, x.c.dspark_block);
+     }
+ 
+-    /// The drafts a pass makes for these asks: the least of their slots'.
++    /// The drafts a pass makes for these asks: the least of their slots', capped to fit all asks in one launch.
+     pub fn blockFor(x: *const Pass, asks: []const Ask) u32 {
+         var n = x.c.dspark_block;
+         for (asks) |a| n = @min(n, x.blockOf(a.slot));
++        if (asks.len > 0) n = @min(n, @max(@as(u32, 1), R / @as(u32, @intCast(asks.len))));
+         return n;
+     }
+ 
+@@ -349,6 +351,20 @@ pub const Pass = struct {
+         return st.ingestConcurrent(&cx, e, x.w, &x.ib, .{ .buf = taps.buf, .off = taps.off }, x.rings, p, d);
+     }
+ 
++    /// Batched multi-slot ingest: parallel actqRows across all slots into `ib.quant`, then 1 main_proj + 3x wkv pass.
++    pub fn encodeIngestBatched(x: *const Pass, e: mtl.ComputeEncoder, taps: []const Taps, r0s: []const u32, total_rows: u32) !void {
++        const k = x.w.mainProjK();
++        const k_bytes = @as(usize, k) * 2;
++        for (taps, r0s) |tp, r0| {
++            const dst: Ref = .{ .buf = x.ib.quant.buf, .off = x.ib.quant.off + @as(usize, r0) * k_bytes };
++            try @import("calls.zig").actqRows(x.p, e, .{ .buf = tp.buf, .off = tp.off }, dst, tp.rows, k);
++        }
++        e.barrier();
++        const cx = x.ctx(total_rows);
++        const refs = x.plan.ingestRefs();
++        return st.ingestFromQuant(&cx, e, x.w, &x.ib, x.rings, refs.pos, refs.dest);
++    }
++
+     /// The ingest's encoders for `n` rows of `taps` (from its first row) with the plan's ingest rows.
+     pub fn encodeIngest(x: *const Pass, e: mtl.ComputeEncoder, taps: Taps, n: u32) !void {
+         return x.encodeIngestAt(e, taps, 0, n);
+@@ -367,9 +383,9 @@ pub const Pass = struct {
          return m.topk > 0 or !x.needsTopK(p);
      }
  
 -    /// The most slots a launch carries (rows are limited to 16).
-+    /// The most slots a launch carries (drafter stage kernels cap at 16 rows).
++    /// The most slots a launch carries (up to max_rows=32 so 4+ concurrent streams share one launch).
      pub fn group(x: *const Pass) u32 {
 -        return @max(1, R / x.c.dspark_block);
-+        return @max(1, @min(@as(u32, 16), R) / x.c.dspark_block);
++        return @max(1, @min(@as(u32, R), @max(R / x.c.dspark_block, @min(@as(u32, 8), R / 4))));
      }
  
      /// The plan and the block ids of a launch for these asks (at most `group`, distinct slots).
-@@ -379,8 +380,8 @@ pub const Pass = struct {
+@@ -379,8 +395,8 @@ pub const Pass = struct {
          var l: Launch = .{ .rows = @intCast(asks.len * n), .n = n, .asks = asks, .gpu = x.mk != null };
          var any_topk = false;
          for (asks) |a| {
@@ -2998,7 +3427,7 @@ index 07a43e958f..158c34bc8f 100644
  pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Head {
      const n: usize = c.vocab;
 diff --git a/zig/src/families/deepseek_v41/metal/dspark_stage.zig b/zig/src/families/deepseek_v41/metal/dspark_stage.zig
-index 61c1e2858b..563e266b27 100644
+index 61c1e2858b..21e852db12 100644
 --- a/zig/src/families/deepseek_v41/metal/dspark_stage.zig
 +++ b/zig/src/families/deepseek_v41/metal/dspark_stage.zig
 @@ -217,7 +217,7 @@ pub fn ingest(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, taps:
@@ -3030,7 +3459,26 @@ index 61c1e2858b..563e266b27 100644
      if (x.p.fp8_dec != null and x.rows <= pipelines.max_rows) return x.proj(e, in, w, out, false);
      if (x.rows <= pipelines.max_rows and pipelines.fp8.splitOf(w.k) == 1) {
          const t = pipelines.fp8_tile;
-@@ -339,7 +343,7 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
+@@ -265,11 +269,16 @@ fn projIngestLayer(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weig
+ 
+ /// Concurrent batched ingest (1..window rows): mainRows, parallel stages' wkv, then parallel stages' keyStore.
+ pub fn ingestConcurrent(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, ib: *const IngestBuf, taps: Ref, rings: []const mtl.Buffer, pos: Ref, dest: Ref) !void {
++    try cl.actqRows(x.p, e, taps, ib.quant, x.rows, d.mainProjK());
++    e.barrier();
++    return ingestFromQuant(x, e, d, ib, rings, pos, dest);
++}
++
++/// Concurrent ingest when `ib.quant` already holds all `x.rows` quantized tap rows (single main_proj + 3x wkv).
++pub fn ingestFromQuant(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, ib: *const IngestBuf, rings: []const mtl.Buffer, pos: Ref, dest: Ref) !void {
+     const c = x.c;
+     const f = pipelines.fused;
+     const cv = ctx_.cv;
+-    try cl.actqRows(x.p, e, taps, ib.quant, x.rows, d.mainProjK());
+-    e.barrier();
+     if (d.main_proj_x3) |m| {
+         try x.x3Proj(e, m, ib.quant, ib.h, false);
+     } else {
+@@ -339,7 +348,7 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
      const D = c.head_dim;
      const table = x.table(w.layer);
      // wq_a and the key's wkv both read hq; fuse via projDual when fp8_dec is active
@@ -3039,7 +3487,7 @@ index 61c1e2858b..563e266b27 100644
          try x.projDual(e, s.hq, ctx_.fp8Of(w, .wq_a) orelse return error.MissingProjection, s.qa, ctx_.fp8Of(w, .wkv) orelse return error.MissingProjection, s.kv);
      } else {
          try x.lin(e, s.hq, w, .wq_a, s.qa);
-@@ -370,8 +374,14 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
+@@ -370,8 +379,14 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
      }
      e.barrier();
      if (fin) |m| pipelines.fused.mixFinish(&x.p.fused, e, m, R);
@@ -3051,12 +3499,12 @@ index 61c1e2858b..563e266b27 100644
 +        const fp = pipelines.fp8;
 +        try pipelines.mxfp4_nax_dec.encodeRope(&x.p.mxfp4_dec.?, e, ctx_.cv(fp.Ref, s.qrq), ctx_.cv(fp.Ref, wb.w), ctx_.cv(fp.Ref, wb.s), ctx_.cv(fp.Ref, s.qrope), .{ .k = wb.k, .n = wb.n, .rows = R, .split = fp.splitOf(wb.k), .out = .bf16 }, .{ .head_dim = D, .positions = @intCast(x.tables.positions), .pos = ctx_.cv(fp.Ref, rows.pos), .table = ctx_.cv(fp.Ref, table) });
 +        e.barrier();
-+    } else if (x.p.decode_fused != null and w.x3 == null and R <= pipelines.max_rows and c.q_lora % 32 == 0 and (c.heads * D) % 32 == 0 and D >= 64) {
++    } else if (x.p.decode_fused != null and w.x3 == null and R <= 16 and c.q_lora % 32 == 0 and (c.heads * D) % 32 == 0 and D >= 64) {
 +        const wb = wb_opt orelse return error.MissingProjection;
          pipelines.decode_fused.wqbRope(&x.p.decode_fused.?, e, s.qrq, wb.w, wb.s, s.q, s.qrope, rows.pos, table, wb.k, wb.n, R, D, @intCast(x.tables.positions));
          e.barrier();
      } else {
-@@ -411,6 +421,7 @@ pub fn shape(x: *const Ctx) !moe.Shape {
+@@ -411,6 +426,7 @@ pub fn shape(x: *const Ctx) !moe.Shape {
          .topk = x.c.dspark_topk,
          .route = x.p.route_dspark orelse return error.NoDspark,
          .plan = x.p.gate_plan_dspark,
@@ -3064,7 +3512,7 @@ index 61c1e2858b..563e266b27 100644
      };
  }
  
-@@ -458,15 +469,25 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
+@@ -458,15 +474,25 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
          g.rmsnorm(gp, e, b.hf, d.norm, b.hfn, x.rows, c.hidden, c.eps);
          e.barrier();
      }
@@ -3118,7 +3566,7 @@ index 4c50823cd6..b52c60bff5 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/metal/early.zig b/zig/src/families/deepseek_v41/metal/early.zig
-index 00a99b9e44..d9fd9d1d43 100644
+index 12378d531d..64f704afab 100644
 --- a/zig/src/families/deepseek_v41/metal/early.zig
 +++ b/zig/src/families/deepseek_v41/metal/early.zig
 @@ -13,7 +13,7 @@ const iface = host.iface;
@@ -3140,8 +3588,8 @@ index 00a99b9e44..d9fd9d1d43 100644
 +    pub fn queueWithPicks(e: *Early, group: []const iface.Segment, logits: mtl.Buffer, logits_off: usize, taps: []const mtl.Buffer, pre_picks: ?@import("forward.zig").Ref) void {
          const n_armed = e.n_armed;
          defer e.n_armed = 0;
-         const x = e.x;
-@@ -166,8 +170,8 @@ pub const Early = struct {
+         // Early GPU picks do not apply grammar masks; the normal pass can use the target's host picks instead.
+@@ -168,11 +172,12 @@ pub const Early = struct {
              const keyed = if (g.sampling) |s| s.temperature > 0 else false;
              any_keyed = any_keyed or keyed;
              const p = host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale);
@@ -3151,7 +3599,11 @@ index 00a99b9e44..d9fd9d1d43 100644
              ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j] };
              total_rows += n;
          }
-@@ -182,7 +186,7 @@ pub const Early = struct {
++        B = @min(B, @max(@as(u32, 1), R / @as(u32, @intCast(G))));
+         if (G * B > R) return;
+         for (group) |g| if (!fitsTables(g.start, g.tokens.len, B, x.tables.positions)) return;
+         ch.block = B;
+@@ -184,7 +189,7 @@ pub const Early = struct {
          defer pool.pop();
          const started = if (x.prof) |p| p.clock() else 0;
          const cb = x.queue.commandBuffer();
@@ -3160,7 +3612,7 @@ index 00a99b9e44..d9fd9d1d43 100644
          cb.commit();
          ch.cb = cb.retain();
          ch.profile_start = started;
-@@ -234,7 +238,7 @@ pub const Early = struct {
+@@ -236,7 +241,7 @@ pub const Early = struct {
          }
      }
  
@@ -3169,7 +3621,7 @@ index 00a99b9e44..d9fd9d1d43 100644
          const x = e.x;
          const G: u32 = @intCast(ch.n_slots);
          if (x.hasQueued()) {
-@@ -246,13 +250,16 @@ pub const Early = struct {
+@@ -248,13 +253,16 @@ pub const Early = struct {
              }
          }
          const ce = cb.compute(.concurrent);
@@ -3189,6 +3641,32 @@ index 00a99b9e44..d9fd9d1d43 100644
          ce.setBuffer(e.plans, 0, 4);
          ce.setBuffer(x.plan.buf, 0, 5);
          ce.setBuffer(x.b.ids.buf, x.b.ids.off, 6);
+@@ -262,12 +270,23 @@ pub const Early = struct {
+         if (ch.gpu) ce.setBuffer(x.mk.?.o.buf, mkv.Out.asks_at, 8) else ce.setBuffer(e.state, result_at, 8);
+         ce.dispatchGroups(mtl.Size.of(G, 1, 1), mtl.Size.of(64, 1, 1));
+         ce.barrier();
+-        for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
+-            if (j > 0) ce.barrier();
++        if (ch.n_slots == 1) {
++            const cs = ch.slots[0];
+             x.encodeIngestAt(ce, .{ .buf = cs.taps, .rows = cs.rows }, cs.r0, cs.rows) catch |err| {
+                 ce.end();
+                 return err;
+             };
++        } else {
++            var tp_buf: [R]dspark.Taps = undefined;
++            var r0_buf: [R]u32 = undefined;
++            for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
++                tp_buf[j] = .{ .buf = cs.taps, .rows = cs.rows };
++                r0_buf[j] = cs.r0;
++            }
++            x.encodeIngestBatched(ce, tp_buf[0..ch.n_slots], r0_buf[0..ch.n_slots], total_rows) catch |err| {
++                ce.end();
++                return err;
++            };
+         }
+         ce.barrier();
+         const l: dspark.Launch = .{ .rows = G * ch.block, .n = ch.block, .asks = &.{}, .gpu = ch.gpu, .use_topk = ch.use_topk };
 diff --git a/zig/src/families/deepseek_v41/metal/engram_safetensors.zig b/zig/src/families/deepseek_v41/metal/engram_safetensors.zig
 index 8796cdf961..d3e9635e5a 100644
 --- a/zig/src/families/deepseek_v41/metal/engram_safetensors.zig
@@ -3647,10 +4125,10 @@ index 445060a089..06a0fd611a 100644
  
  test "a round's command buffers: one layer, then four even parts of the rest" {
 diff --git a/zig/src/families/deepseek_v41/metal/glue.zig b/zig/src/families/deepseek_v41/metal/glue.zig
-index cd54871ee8..e223b3431c 100644
+index cd54871ee8..45b93d2bb7 100644
 --- a/zig/src/families/deepseek_v41/metal/glue.zig
 +++ b/zig/src/families/deepseek_v41/metal/glue.zig
-@@ -172,12 +172,17 @@ pub fn gatePlan(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Re
+@@ -172,12 +172,31 @@ pub fn gatePlan(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Re
  /// Rows per threadgroup row-slice (`ga.rows_group`) and slice count for `tf_dsv41_route_gate_plan_256`.
  pub fn gatePlan256Split(rows: u32) struct { per: u32, row_groups: u32 } {
      std.debug.assert(rows > 0 and rows <= 64);
@@ -3661,9 +4139,23 @@ index cd54871ee8..e223b3431c 100644
      return .{ .per = per, .row_groups = row_groups };
  }
  
-+/// The 256-thread parallel-softplus turbo gate matvec, route and experts' plan (`1 <= rows <= 64`, `experts <= 512`).
++/// The 256-thread parallel-softplus turbo gate matvec, route and experts' plan (`1 <= rows <= 64`, `experts <= 512`, 0-ULP exact).
 +pub fn gatePlanTurbo(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
 +    return gatePlan256(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale);
++}
++
++/// 4 experts/TG (2 SGs/expert, 96 TGs for E=384, row_groups=1 for rows<=8 so gate_w is read once) when TF_DSV41_TOPP_ON=1.
++pub fn gatePlanTurboFast(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
++    std.debug.assert(rows > 0 and rows <= 64 and experts <= 512);
++    e.setPipeline(pipe);
++    bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
++    e.setValue(extern struct { rows: i32, topk: i32, scale: f32, eps: f32 }{ .rows = @intCast(rows), .topk = @intCast(topk), .scale = scale, .eps = 1e-20 }, 4);
++    for ([_]Ref{ r.picks, r.weights, plan[0], plan[1], plan[2], plan[3], x, gate }, 5..) |b, i| e.setBuffer(b.buf, b.off, i);
++    const per: u32 = if (rows <= 8) rows else 8;
++    const row_groups = (rows + per - 1) / per;
++    e.setValue([2]u32{ k, per }, 13);
++    e.setBuffer(sync.buf, sync.off, 14);
++    e.dispatchGroups(mtl.Size.of((experts + 3) / 4 * row_groups, 1, 1), mtl.Size.of(256, 1, 1));
 +}
 +
  /// The 256-thread gate matvec, route and experts' plan in one launch (`1 <= rows <= 64`, `experts <= 512`).
@@ -3725,7 +4217,7 @@ index 6cdef42b0e..140bdaffd4 100644
  
  /// Emits only the hc_mix partial sums so they ride concurrently with attention's first projection wave.
 diff --git a/zig/src/families/deepseek_v41/metal/markov.zig b/zig/src/families/deepseek_v41/metal/markov.zig
-index 68dbee6394..e73a93f115 100644
+index 68dbee6394..a73b2af969 100644
 --- a/zig/src/families/deepseek_v41/metal/markov.zig
 +++ b/zig/src/families/deepseek_v41/metal/markov.zig
 @@ -39,6 +39,7 @@ const Args = extern struct { vocab: u32, rows: u32, step: u32, parts: u32, dim:
@@ -3847,7 +4339,7 @@ index 68dbee6394..e73a93f115 100644
      e.dispatchGroups(mtl.Size.of(asks * rows, 1, 1), mtl.Size.of(1024, 1, 1));
      if (select) encodeTopKPart(p, e, o, logits, sa);
 -    const use_nax = asks >= 2 and p.z_nax != null;
-+    const use_i8 = t.w2_i8 != null and p.z_i8 != null and asks == 1;
++    const use_i8 = t.w2_i8 != null and p.z_i8 != null and asks <= 8;
 +    const use_nax = !use_i8 and asks >= 2 and p.z_nax != null;
      const y_groups = if (use_nax) (asks + 15) / 16 else (asks + 3) / 4;
      const tg_z: usize = if (use_nax) 128 else 32 * simdgroups;
@@ -3880,7 +4372,7 @@ index 8281539275..820de5664e 100644
          var weights_bytes: u64 = 0;
          for (bufs.items) |b| weights_bytes += @as(u64, b.length());
 diff --git a/zig/src/families/deepseek_v41/metal/moe.zig b/zig/src/families/deepseek_v41/metal/moe.zig
-index dd813e3caf..43d9473af6 100644
+index dd813e3caf..35a931b25f 100644
 --- a/zig/src/families/deepseek_v41/metal/moe.zig
 +++ b/zig/src/families/deepseek_v41/metal/moe.zig
 @@ -12,7 +12,7 @@ const f = pipelines.fused;
@@ -3909,7 +4401,7 @@ index dd813e3caf..43d9473af6 100644
          return encodeFused(x, e, w, separate, j, fin, next);
      }
      if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
-@@ -46,19 +47,20 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
+@@ -46,19 +47,29 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
      const gp = &x.p.glue;
      const R = x.rows;
      const call: ex.Call = .{ .rows = R, .k = c.hidden, .n = c.expert_width, .experts = sh.experts, .topk = sh.topk };
@@ -3922,10 +4414,18 @@ index dd813e3caf..43d9473af6 100644
      if (sh.plan) |pp| {
          // the gate's logits, route and plan in one launch beside the shared FP8 w1 and w3 and act_quant(x)
 -        if (sh.plan_256 != null and sh.experts <= 512 and R <= 64) {
--            g.gatePlan256(sh.plan_256.?, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
-+        const p256 = sh.plan_turbo orelse sh.plan_256;
-+        if (p256 != null and sh.experts <= 512 and R <= 64) {
-+            g.gatePlan256(p256.?, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
++        if (sh.plan_turbo) |pt| {
++            if (sh.experts <= 512 and R <= 64) {
++                if (x.p.gate_plan_turbo_anchor != null and sh.experts == c.experts) {
++                    g.gatePlanTurboFast(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
++                } else {
++                    g.gatePlanTurbo(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
++                }
++            } else {
++                g.gatePlan(pp, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
++            }
++        } else if (sh.plan_256 != null and sh.experts <= 512 and R <= 64) {
+             g.gatePlan256(sh.plan_256.?, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
          } else {
              g.gatePlan(pp, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
          }
@@ -3998,7 +4498,7 @@ index 0000000000..7dc9e92adb
 +}
 diff --git a/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig b/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig
 new file mode 100644
-index 0000000000..f2cf8cdd99
+index 0000000000..e57328e23c
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig
 @@ -0,0 +1,194 @@
@@ -4047,9 +4547,9 @@ index 0000000000..f2cf8cdd99
 +
 +pub const Pipelines = struct {
 +    simt: [2][2][2]mtl.Pipeline,
-+    nax32: [2][2]mtl.Pipeline,
++    nax32: [3][2]mtl.Pipeline,
 +    dual_simt: [2]mtl.Pipeline,
-+    dual_nax32: [2]mtl.Pipeline,
++    dual_nax32: [3]mtl.Pipeline,
 +
 +    pub fn load(device: mtl.Device) !?Pipelines {
 +        if (!available(device)) return null;
@@ -4059,7 +4559,7 @@ index 0000000000..f2cf8cdd99
 +    pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
 +        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
 +        defer lib.deinit();
-+        var list: [16]mtl.Pipeline = undefined;
++        var list: [19]mtl.Pipeline = undefined;
 +        var built: usize = 0;
 +        errdefer for (list[0..built]) |x| x.deinit();
 +        var p: Pipelines = undefined;
@@ -4075,7 +4575,7 @@ index 0000000000..f2cf8cdd99
 +                }
 +            }
 +        }
-+        for ([_]u32{ 8, 16 }, 0..) |mt, mi| {
++        for ([_]u32{ 8, 16, 32 }, 0..) |mt, mi| {
 +            for ([_][]const u8{ "f32", "bf16" }, 0..) |onm, oi| {
 +                const nm = try std.fmt.bufPrint(&nbuf, "tf_dsv41_mxfp4_nax32_r{d}_{s}", .{ mt, onm });
 +                const pl = try mtl.Pipeline.init(device, lib, nm, false);
@@ -4091,7 +4591,7 @@ index 0000000000..f2cf8cdd99
 +            built += 1;
 +            p.dual_simt[ti] = pl;
 +        }
-+        for ([_]u32{ 8, 16 }, 0..) |mt, mi| {
++        for ([_]u32{ 8, 16, 32 }, 0..) |mt, mi| {
 +            const nm = try std.fmt.bufPrint(&nbuf, "tf_dsv41_mxfp4_dual_nax32_r{d}", .{mt});
 +            const pl = try mtl.Pipeline.init(device, lib, nm, false);
 +            list[built] = pl;
@@ -4143,8 +4643,8 @@ index 0000000000..f2cf8cdd99
 +        e.setPipeline(p.dual_simt[rows - 1]);
 +        e.dispatchGroups(mtl.Size.of((n1 + n2 + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
 +    } else {
-+        const mi: usize = if (rows <= 8) 0 else 1;
-+        const mt: u32 = if (rows <= 8) 8 else 16;
++        const mi: usize = if (rows <= 8) 0 else if (rows <= 16) 1 else 2;
++        const mt: u32 = if (rows <= 8) 8 else if (rows <= 16) 16 else 32;
 +        e.setPipeline(p.dual_nax32[mi]);
 +        e.dispatchGroups(mtl.Size.of((n1 + n2 + 31) / 32, 1, (rows + mt - 1) / mt), mtl.Size.of(256, 1, 1));
 +    }
@@ -4183,8 +4683,8 @@ index 0000000000..f2cf8cdd99
 +        e.setPipeline(p.simt[fm.fi][c.rows - 1][oi]);
 +        e.dispatchGroups(mtl.Size.of((c.n + fm.cols - 1) / fm.cols, b.n, 1), mtl.Size.of(fm.threads, 1, 1));
 +    } else {
-+        const mi: usize = if (c.rows <= 8) 0 else 1;
-+        const mt: u32 = if (c.rows <= 8) 8 else 16;
++        const mi: usize = if (c.rows <= 8) 0 else if (c.rows <= 16) 1 else 2;
++        const mt: u32 = if (c.rows <= 8) 8 else if (c.rows <= 16) 16 else 32;
 +        e.setPipeline(p.nax32[mi][oi]);
 +        e.dispatchGroups(mtl.Size.of((c.n + 31) / 32, b.n, (c.rows + mt - 1) / mt), mtl.Size.of(256, 1, 1));
 +    }
@@ -4430,6 +4930,35 @@ index c71d443a2e..6b9793338f 100644
          try x.proj(e, in, wg, out, R);
      }
  }
+diff --git a/zig/src/families/deepseek_v41/metal/prompt_rows.zig b/zig/src/families/deepseek_v41/metal/prompt_rows.zig
+index 68a8069b5e..b183be6c93 100644
+--- a/zig/src/families/deepseek_v41/metal/prompt_rows.zig
++++ b/zig/src/families/deepseek_v41/metal/prompt_rows.zig
+@@ -4,6 +4,7 @@ const host = @import("dsv41");
+ const lanes = host.lanes;
+ const prompt = @import("prompt.zig");
+ const pooled = @import("target_pool.zig");
++const logprob = @import("target_logprob.zig");
+ const steps = @import("prompt_steps.zig");
+ const Target = @import("target.zig").Target;
+ 
+@@ -50,11 +51,11 @@ pub fn run(t: *Target, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw:
+         t.ringTaps(s, upto);
+         const lg = pr.logits(c);
+         const base: usize = @intCast(upto - pr.head);
+-        for (0..pr.head) |j| {
+-            const pos = base + j;
+-            if (pos + 1 >= hist.len) continue;
+-            const row = lanes.logprob.rankedF32Row(lg[j * V ..][0..V], hist[pos + 1], k);
+-            try out.append(t.a, row);
++        const scored: usize = @min(@as(usize, pr.head), hist.len -| (base + 1));
++        if (scored > 0) {
++            const start_out = out.items.len;
++            try out.resize(t.a, start_out + scored);
++            logprob.rankedRowsPool(t.a, &t.lp_pool, lg, 0, V, hist[base + 1 ..][0..scored], k, out.items[start_out..][0..scored]);
+         }
+         end = upto;
+     }
 diff --git a/zig/src/families/deepseek_v41/metal/round_prof.zig b/zig/src/families/deepseek_v41/metal/round_prof.zig
 index 7d28945f62..b19c985bb5 100644
 --- a/zig/src/families/deepseek_v41/metal/round_prof.zig
@@ -4467,7 +4996,7 @@ index e2302c5cf4..83d467cc94 100644
              .decode_share = m.opt.decode_share,
              .prompt_cache = keptStates(m.parts.env.c, m.t.cache.on()),
 diff --git a/zig/src/families/deepseek_v41/metal/target.zig b/zig/src/families/deepseek_v41/metal/target.zig
-index bf545ee82c..a27fa4e36e 100644
+index cf34e2f280..e4584e7981 100644
 --- a/zig/src/families/deepseek_v41/metal/target.zig
 +++ b/zig/src/families/deepseek_v41/metal/target.zig
 @@ -63,7 +63,7 @@ pub const Options = struct {
@@ -4479,7 +5008,32 @@ index bf545ee82c..a27fa4e36e 100644
      drain: *const fn (ctx: *anyopaque) anyerror!void,
  };
  /// What the target did, for the tests and the logs; `most_between`: the most launches between two of a prompt's pieces.
-@@ -569,7 +569,7 @@ pub const Target = struct {
+@@ -100,6 +100,7 @@ pub const Target = struct {
+     /// the row a scored prompt writes once its choice is taken (null: no row asked for)
+     prompt_row: ?*Row = null,
+     prompt_k: u8 = 0,
++    lp_pool: ?*logprob.Pool = null,
+     pub fn init(a: Allocator, env: Env, opt: Options) !*Target {
+         const c = env.c;
+         if (opt.slots == 0 or opt.limit == 0 or opt.limit > env.tables.positions) return error.BadOptions;
+@@ -185,6 +186,7 @@ pub const Target = struct {
+         if (t.pr) |*p| p.deinit();
+         if (t.front) |fs| fs.deinit();
+         t.b.deinit();
++        if (t.lp_pool) |lp| lp.deinit(t.a);
+         t.a.free(t.pick_vals);
+         t.a.free(t.pick_ids);
+         t.a.destroy(t);
+@@ -442,7 +444,7 @@ pub const Target = struct {
+             s.whole = true;
+             t.stats.windows += 1;
+             t.stats.rows += n;
+-            try logprob.windowRows(lg, r0, V, g, out[0..n]);
++            try logprob.windowRowsPool(t.a, &t.lp_pool, lg, r0, V, g, out[0..n]);
+             r0 += n;
+         }
+         t.stats.launches += 1;
+@@ -523,7 +525,7 @@ pub const Target = struct {
          const w: u32 = @intCast(tapWidth(t.env.c));
          if (s.after_prompt) return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = s.ptaps_rows, .stride = w };
          const tb = s.kv.taps orelse return .{ .address = 0, .rows = 0, .stride = w };
@@ -4489,10 +5043,10 @@ index bf545ee82c..a27fa4e36e 100644
  
      /// The request ended: its state is kept (the prompt cache) when every launch of it completed.
 diff --git a/zig/src/families/deepseek_v41/metal/target_launch.zig b/zig/src/families/deepseek_v41/metal/target_launch.zig
-index a31446179f..b25762fe84 100644
+index 3a4f4188fd..870d1d9d42 100644
 --- a/zig/src/families/deepseek_v41/metal/target_launch.zig
 +++ b/zig/src/families/deepseek_v41/metal/target_launch.zig
-@@ -38,11 +38,27 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
+@@ -39,11 +39,27 @@ pub fn run(t: *Target, runs: []const Run, group: []const iface.Segment, rec: ?*r
      if (look_up) |l| forward.prefetchRows(pieces[0..runs.len], l);
      try e.s.writeSpans(c, spans[0..runs.len]);
      if (rec) |r| r.lap(.prepare);
@@ -4522,7 +5076,7 @@ index a31446179f..b25762fe84 100644
  }
  
  /// A launch's hooks: each Engram layer's rows before the command buffer that reads them, the drafter's chain after.
-@@ -51,19 +67,31 @@ const Hook = struct {
+@@ -52,19 +68,31 @@ const Hook = struct {
      group: []const iface.Segment,
      pieces: []const forward.Piece,
      look_up: ?forward.Lookup,
@@ -4555,13 +5109,19 @@ index a31446179f..b25762fe84 100644
      }
  };
  
-@@ -102,8 +130,21 @@ pub fn serial(t: *Target, slot: u32, ids: []const u32, n: usize, smp: ?lanes.Sam
+@@ -103,7 +131,7 @@ pub fn serial(t: *Target, slot: u32, ids: []const u32, n: usize, smp: ?lanes.Sam
      return out.toOwnedSlice(t.a);
  }
  
--/// Picks a segment's choices using GPU argmax for greedy rows (falling back on NaN or sampled rows).
-+/// Picks a segment's choices using GPU early_picks / argmax when valid, falling back on NaN or unsupported rows.
+-/// Picks masked rows on the host; ordinary greedy rows can use the fused GPU argmax.
++/// Picks masked rows on the host; unmasked rows use GPU early_picks / argmax when valid, falling back on NaN or unsupported rows.
  pub fn chooseSegment(t: *const Target, lg: []const f32, r0: usize, n: usize, V: usize, g: iface.Segment, out: []u32) !void {
+     if (g.masks.len > 0) {
+         const words = try pick_mask.maskWords(V, n, g.masks);
+@@ -112,6 +140,19 @@ pub fn chooseSegment(t: *const Target, lg: []const f32, r0: usize, n: usize, V:
+         }
+         return;
+     }
 +    const flag_ptr: *const u32 = @ptrCast(@alignCast(t.b.bytes(t.b.pick_flag, 4).ptr));
 +    if (flag_ptr.* != 0) {
 +        const picked: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, t.b.bytes(t.b.pick_out, (r0 + n) * 4)));
@@ -4578,31 +5138,274 @@ index a31446179f..b25762fe84 100644
      if (t.env.p.decode_fused != null and (g.sampling == null or g.sampling.?.temperature <= 0)) {
          const ids = t.b.argmaxOf(r0 + n)[r0..][0..n];
          var ok = true;
+diff --git a/zig/src/families/deepseek_v41/metal/target_logprob.zig b/zig/src/families/deepseek_v41/metal/target_logprob.zig
+index 4d5ba00deb..53c2ddc552 100644
+--- a/zig/src/families/deepseek_v41/metal/target_logprob.zig
++++ b/zig/src/families/deepseek_v41/metal/target_logprob.zig
+@@ -1,10 +1,132 @@
+-//! Raw-logit rows for the Metal target: the head's f32 logits are already on the host, so a row is a CPU top-k.
++//! Raw-logit rows for the Metal target: the head's f32 logits are already on the host, so rows run CPU top-k.
+ const std = @import("std");
++const c = std.c;
+ const host = @import("dsv41");
+ const lanes = host.lanes;
+ const Row = lanes.logprob.Row;
+ const iface = host.iface;
+ 
++pub const max_workers: usize = 15;
++pub const parallel_min_vocab: usize = 4096;
++
++const Batch = struct {
++    lg: []const f32,
++    r0: usize,
++    v: usize,
++    picks: []const u32,
++    k: u8,
++    ranked: bool = false,
++    out: []Row,
++    next: usize = 1,
++    inflight: usize = 0,
++};
++
++/// Persistent worker pool for multi-row decode and prompt-scoring `f32Row` / `rankedF32Row` evaluations.
++pub const Pool = struct {
++    mutex: c.pthread_mutex_t = .{},
++    work_cond: c.pthread_cond_t = .{},
++    done_cond: c.pthread_cond_t = .{},
++    batch: ?*Batch = null,
++    stop: bool = false,
++    count: usize = 0,
++    threads: [max_workers]?std.Thread = @splat(null),
++
++    pub fn init(a: std.mem.Allocator) !*Pool {
++        const p = try a.create(Pool);
++        p.* = .{};
++        const cpus = std.Thread.getCpuCount() catch 4;
++        const want = @min(max_workers, cpus -| 1);
++        for (0..want) |i| {
++            if (std.Thread.spawn(.{ .stack_size = 256 * 1024 }, workerMain, .{p})) |th| {
++                p.threads[i] = th;
++                p.count += 1;
++            } else |_| break;
++        }
++        return p;
++    }
++
++    pub fn deinit(p: *Pool, a: std.mem.Allocator) void {
++        _ = c.pthread_mutex_lock(&p.mutex);
++        p.stop = true;
++        _ = c.pthread_cond_broadcast(&p.work_cond);
++        _ = c.pthread_mutex_unlock(&p.mutex);
++        for (&p.threads) |*th| if (th.*) |t| {
++            t.join();
++            th.* = null;
++        };
++        a.destroy(p);
++    }
++
++    fn computeOne(b: *const Batch, r: usize) void {
++        const slice = b.lg[(b.r0 + r) * b.v ..][0..b.v];
++        b.out[r] = if (b.ranked)
++            lanes.logprob.rankedF32Row(slice, b.picks[r], b.k)
++        else
++            lanes.logprob.f32Row(slice, b.picks[r], b.k);
++    }
++
++    fn workerMain(p: *Pool) void {
++        while (true) {
++            _ = c.pthread_mutex_lock(&p.mutex);
++            while (!p.stop and (p.batch == null or p.batch.?.next >= p.batch.?.picks.len)) {
++                _ = c.pthread_cond_wait(&p.work_cond, &p.mutex);
++            }
++            if (p.stop) {
++                _ = c.pthread_mutex_unlock(&p.mutex);
++                return;
++            }
++            const b = p.batch.?;
++            const r = b.next;
++            b.next += 1;
++            b.inflight += 1;
++            _ = c.pthread_mutex_unlock(&p.mutex);
++            computeOne(b, r);
++            _ = c.pthread_mutex_lock(&p.mutex);
++            b.inflight -= 1;
++            if (b.inflight == 0 and b.next >= b.picks.len) _ = c.pthread_cond_broadcast(&p.done_cond);
++            _ = c.pthread_mutex_unlock(&p.mutex);
++        }
++    }
++
++    pub fn run(p: *Pool, lg: []const f32, r0: usize, V: usize, picks: []const u32, k: u8, ranked: bool, out: []Row) void {
++        std.debug.assert(out.len == picks.len);
++        if (picks.len == 0) return;
++        var b = Batch{ .lg = lg, .r0 = r0, .v = V, .picks = picks, .k = k, .ranked = ranked, .out = out };
++        if (picks.len == 1 or p.count == 0 or V < parallel_min_vocab) {
++            for (0..picks.len) |r| computeOne(&b, r);
++            return;
++        }
++        _ = c.pthread_mutex_lock(&p.mutex);
++        while (p.batch != null) _ = c.pthread_cond_wait(&p.done_cond, &p.mutex);
++        p.batch = &b;
++        if (picks.len - 1 <= 4) {
++            for (0..picks.len - 1) |_| _ = c.pthread_cond_signal(&p.work_cond);
++        } else _ = c.pthread_cond_broadcast(&p.work_cond);
++        _ = c.pthread_mutex_unlock(&p.mutex);
++
++        computeOne(&b, 0);
++
++        _ = c.pthread_mutex_lock(&p.mutex);
++        while (b.next < b.picks.len) {
++            const r = b.next;
++            b.next += 1;
++            _ = c.pthread_mutex_unlock(&p.mutex);
++            computeOne(&b, r);
++            _ = c.pthread_mutex_lock(&p.mutex);
++        }
++        while (b.inflight > 0) _ = c.pthread_cond_wait(&p.done_cond, &p.mutex);
++        p.batch = null;
++        _ = c.pthread_cond_broadcast(&p.done_cond);
++        _ = c.pthread_mutex_unlock(&p.mutex);
++    }
++};
++
++fn getOrInitPool(a: std.mem.Allocator, slot: *?*Pool) ?*Pool {
++    if (slot.*) |p| return p;
++    slot.* = Pool.init(a) catch return null;
++    return slot.*;
++}
++
+ /// Fill `row` with the logits' row for `choice`; a missing head snapshot is the generic target's own error.
+ pub fn promptRow(row: ?*Row, k: u8, logits: []const f32, choice: u32) !void {
+     const r = row orelse return;
+@@ -17,17 +139,41 @@ pub fn fill(lg: []const f32, r0: usize, V: usize, picks: []const u32, k: u8, out
+     for (picks, 0..) |pick, r| out[r] = lanes.logprob.f32Row(lg[(r0 + r) * V ..][0..V], pick, k);
+ }
+ 
++/// `fill` over `Target`'s lazily-started persistent worker pool (`0`-ULP identical to `lanes.logprob.f32Row`).
++pub fn fillPool(a: std.mem.Allocator, slot: *?*Pool, lg: []const f32, r0: usize, V: usize, picks: []const u32, k: u8, out: []Row) void {
++    if (picks.len >= 2 and V >= parallel_min_vocab) {
++        if (getOrInitPool(a, slot)) |p| return p.run(lg, r0, V, picks, k, false, out);
++    }
++    fill(lg, r0, V, picks, k, out);
++}
++
++/// Ranked prompt-scoring rows (`lanes.logprob.rankedF32Row`) evaluated in parallel over `Target`'s worker pool.
++pub fn rankedRowsPool(a: std.mem.Allocator, slot: *?*Pool, lg: []const f32, r0: usize, V: usize, picks: []const u32, k: u8, out: []Row) void {
++    if (picks.len >= 2 and V >= parallel_min_vocab) {
++        if (getOrInitPool(a, slot)) |p| return p.run(lg, r0, V, picks, k, true, out);
++    }
++    for (picks, 0..) |pick, r| out[r] = lanes.logprob.rankedF32Row(lg[(r0 + r) * V ..][0..V], pick, k);
++}
++
+ /// A window segment gets one logprob row per token when requested, and none otherwise.
+ pub fn checkWindow(g: iface.Segment) !void {
+     if (g.logrows.len != (if (g.logprobs != null) g.tokens.len else 0)) return error.LogprobRow;
+ }
+ 
++/// A window segment's rows: the host gives one a token when it asks for rows, and none when it does not.
+ pub fn windowRows(lg: []const f32, r0: usize, V: usize, g: iface.Segment, picks: []const u32) !void {
+     try checkWindow(g);
+     const k = g.logprobs orelse return;
+     fill(lg, r0, V, picks, k, g.logrows);
+ }
+ 
++/// `windowRows` accelerated across `Target`'s lazily-started persistent worker pool when `n >= 2` and `V >= 4096`.
++pub fn windowRowsPool(a: std.mem.Allocator, slot: *?*Pool, lg: []const f32, r0: usize, V: usize, g: iface.Segment, picks: []const u32) !void {
++    try checkWindow(g);
++    const k = g.logprobs orelse return;
++    fillPool(a, slot, lg, r0, V, picks, k, g.logrows);
++}
++
+ test "a prompt row is the f32 top-k of the head's logits, and an empty head is refused" {
+     var l: [24]f32 = undefined;
+     for (&l, 0..) |*w, i| w.* = @floatFromInt(i % 5);
+@@ -41,16 +187,53 @@ test "a prompt row is the f32 top-k of the head's logits, and an empty head is r
+     try promptRow(null, 20, &l, 0); // no row asked for: nothing to do
+ }
+ 
+-test "window rows follow the picks and the window's logits" {
+-    var lg: [4 * 32]f32 = undefined;
+-    for (&lg, 0..) |*w, i| w.* = @floatFromInt((i * 3) % 7);
+-    var out: [4]Row = undefined;
+-    try std.testing.expectEqual(@as(usize, 4), out.len);
+-    const picks = [_]u32{ 2, 5, 9, 14 };
+-    fill(&lg, 0, 32, &picks, 20, &out);
+-    for (out, 0..) |r, i| {
+-        const want = lanes.logprob.f32Row(lg[i * 32 ..][0..32], picks[i], 20);
+-        try std.testing.expectEqual(want.logprob, r.logprob);
++test "window rows and persistent parallel Pool match serial f32Row and rankedF32Row bit-for-bit" {
++    const a = std.testing.allocator;
++    var lg_small: [4 * 32]f32 = undefined;
++    for (&lg_small, 0..) |*w, i| w.* = @floatFromInt((i * 3) % 7);
++    var out_small: [4]Row = undefined;
++    const picks_small = [_]u32{ 2, 5, 9, 14 };
++    fill(&lg_small, 0, 32, &picks_small, 20, &out_small);
++    for (out_small, 0..) |r, i| {
++        const want = lanes.logprob.f32Row(lg_small[i * 32 ..][0..32], picks_small[i], 20);
++        try std.testing.expectEqual(@as(u32, @bitCast(want.logprob)), @as(u32, @bitCast(r.logprob)));
+         try std.testing.expectEqualSlices(u32, want.ids[0..want.count], r.ids[0..r.count]);
+     }
++
++    const V: usize = 4352;
++    const R: usize = 16;
++    const lg = try a.alloc(f32, R * V);
++    defer a.free(lg);
++    var rng = std.Random.DefaultPrng.init(0x5150);
++    for (lg, 0..) |*w, i| w.* = if (i % 257 == 0) 7.5 else (rng.random().float(f32) - 0.5) * 24.0;
++    lg[3 * V + 17] = -0.0;
++    lg[3 * V + 18] = 0.0;
++    var picks: [R]u32 = undefined;
++    for (&picks, 0..) |*p, i| p.* = @intCast((i * 313 + 7) % V);
++
++    var pool_slot: ?*Pool = null;
++    defer if (pool_slot) |p| p.deinit(a);
++    for ([_]usize{ 1, 2, 5, 8, 16 }) |rows| {
++        var want: [R]Row = undefined;
++        var got: [R]Row = undefined;
++        fill(lg, 0, V, picks[0..rows], 5, want[0..rows]);
++        fillPool(a, &pool_slot, lg, 0, V, picks[0..rows], 5, got[0..rows]);
++        for (0..rows) |r| {
++            try std.testing.expectEqual(want[r].token, got[r].token);
++            try std.testing.expectEqual(want[r].count, got[r].count);
++            try std.testing.expectEqual(@as(u32, @bitCast(want[r].logprob)), @as(u32, @bitCast(got[r].logprob)));
++            try std.testing.expectEqualSlices(u32, want[r].ids[0..want[r].count], got[r].ids[0..got[r].count]);
++            for (0..want[r].count) |j| {
++                try std.testing.expectEqual(@as(u32, @bitCast(want[r].logprobs[j])), @as(u32, @bitCast(got[r].logprobs[j])));
++            }
++        }
++        rankedRowsPool(a, &pool_slot, lg, 0, V, picks[0..rows], 5, got[0..rows]);
++        for (0..rows) |r| {
++            const rw = lanes.logprob.rankedF32Row(lg[r * V ..][0..V], picks[r], 5);
++            try std.testing.expectEqual(rw.rank, got[r].rank);
++            try std.testing.expectEqual(@as(u32, @bitCast(rw.logprob)), @as(u32, @bitCast(got[r].logprob)));
++            try std.testing.expectEqualSlices(u32, rw.ids[0..rw.count], got[r].ids[0..got[r].count]);
++        }
++    }
++    try std.testing.expect(pool_slot != null);
+ }
 diff --git a/zig/src/families/deepseek_v41/metal/tree.zig b/zig/src/families/deepseek_v41/metal/tree.zig
-index 915cbbd5ab..344051d5fc 100644
+index 11c6cec2cb..186b48bae2 100644
 --- a/zig/src/families/deepseek_v41/metal/tree.zig
 +++ b/zig/src/families/deepseek_v41/metal/tree.zig
-@@ -43,6 +43,10 @@ pub const Open = struct {
-     rowmap: [R]u32 = undefined,
+@@ -45,12 +45,18 @@ pub const Open = struct {
      /// tree rows whose choice is in (the launch phase)
      done: [R]bool = undefined,
+     mask_words: usize = 0,
 +    ids_all: [R]u32 = @splat(0),
 +    parents_all: [R]i32 = @splat(-1),
 +    taps_chain: u8 = 0,
 +    taps_rows: u8 = 0,
-     draws: []const u64 = &.{},
-     sampling: ?host.lanes.Sampling = null,
-     out: []u32 = &.{},
-@@ -52,6 +56,8 @@ pub const Open = struct {
+ 
+     /// Chains of the tree: one from row 0, one from each row that is not its parent's first child.
+     fn split(o: *Open, g: iface.Segment) !void {
          const ps = g.parents.?;
          const n = ps.len;
-         if (n == 0 or n > R or g.draws.len != n or ps[0] != -1) return error.TreeRows;
+         if (n == 0 or n > R or g.tokens.len != n or g.draws.len != n or ps[0] != -1) return error.TreeRows;
 +        @memcpy(o.ids_all[0..n], g.tokens);
 +        @memcpy(o.parents_all[0..n], ps);
          var first: [R]u8 = @splat(none);
          for (ps[1..], 1..) |q, r| {
              if (q < 0 or q >= r) return error.TreeParents;
-@@ -127,6 +133,12 @@ pub const Tree = struct {
+@@ -126,6 +132,12 @@ pub const Tree = struct {
          return if (o.live) o.rowmap[0..o.rows] else null;
      }
  
@@ -4615,7 +5418,7 @@ index 915cbbd5ab..344051d5fc 100644
      /// The slot ran another window: its tree is over.
      pub fn close(tr: *Tree, slot: u32) void {
          if (tr.of(slot)) |o| {
-@@ -193,17 +205,40 @@ pub const Tree = struct {
+@@ -197,11 +209,35 @@ pub const Tree = struct {
                      ci = 0;
                  }
              }
@@ -4624,14 +5427,15 @@ index 915cbbd5ab..344051d5fc 100644
 +                var ri: usize = 0;
 +                const row_cfg: []pipelines.early_picks.Row = @alignCast(std.mem.bytesAsSlice(pipelines.early_picks.Row, t.b.bytes(t.b.pick_rows, rows * @sizeOf(pipelines.early_picks.Row))));
 +                for (whose[0..m]) |w| {
-+                    const o = &tr.open[trees[w[0]]];
-+                    if (!pipelines.early_picks.supported(o.sampling, c.vocab)) {
++                    const g = segs[trees[w[0]]];
++                    const o = &tr.open[g.slot];
++                    if (g.masks.len > 0 or !pipelines.early_picks.supported(g.sampling, c.vocab)) {
 +                        ok_gpu = false;
 +                        break;
 +                    }
 +                    const ch = &o.chains[w[1]];
 +                    for (ch.rows[0..ch.n]) |row| {
-+                        row_cfg[ri] = pipelines.early_picks.Row.of(o.sampling, o.draws[row]);
++                        row_cfg[ri] = pipelines.early_picks.Row.of(g.sampling, g.draws[row]);
 +                        ri += 1;
 +                    }
 +                }
@@ -4649,25 +5453,36 @@ index 915cbbd5ab..344051d5fc 100644
 +            const gpu_out: []const u32 = if (gpu_done) @alignCast(std.mem.bytesAsSlice(u32, t.b.bytes(t.b.pick_out, rows * 4))) else &.{};
              var r0: usize = 0;
              for (whose[0..m]) |w| {
-                 const o = &tr.open[trees[w[0]]];
-                 const ch = &o.chains[w[1]];
+                 const g = segs[trees[w[0]]];
+@@ -211,7 +247,7 @@ pub const Tree = struct {
                  for (ch.rows[0..ch.n], 0..) |row, i| {
--                    const got = try picks.choose(t, lg[(r0 + i) * V ..][0..V], o.draws[row], o.sampling);
-+                    const got = if (gpu_done and gpu_out[r0 + i] < V) gpu_out[r0 + i] else try picks.choose(t, lg[(r0 + i) * V ..][0..V], o.draws[row], o.sampling);
+                     const bits = g.masks[@as(usize, row) * o.mask_words ..][0..o.mask_words];
+                     const logits = lg[(r0 + i) * V ..][0..V];
+-                    const got = try pick_mask.choose(t, logits, bits, g.draws[row], g.sampling);
++                    const got = if (gpu_done and bits.len == 0 and gpu_out[r0 + i] < V) gpu_out[r0 + i] else try pick_mask.choose(t, logits, bits, g.draws[row], g.sampling);
                      // a row run again in front of a branch must choose as it did on its own chain
-                     if (o.done[row] and o.out[row] != got) return error.BranchUnstable;
+                     if (o.done[row] and out[row] != got) return error.BranchUnstable;
                      if (o.home[row] == w[1]) {
-@@ -242,7 +277,8 @@ pub const Tree = struct {
-         errdefer o.* = .{};
+@@ -228,7 +264,7 @@ pub const Tree = struct {
+                 r.end();
+             }
+         }
+-        for (trees[0..n]) |i| tr.finish(t, segs[i].slot);
++        for (trees[0..n]) |i| tr.finish(t, segs[i].slot, outs[i]);
+     }
+ 
+     /// One tree's checks, chains and shadows (synced to its slot), and its main chain's ids on the slot.
+@@ -249,7 +285,8 @@ pub const Tree = struct {
+         o.mask_words = try pick_mask.maskWords(c.vocab, g.tokens.len, g.masks);
          try o.split(g);
          o.pending = true; // the shadows it picks are taken for this round
 -        for (o.chains[1..o.n_chains]) |*ch| ch.shadow = try tr.pick(t, g.slot);
 +        const need_lim: u32 = @intCast(g.start + g.tokens.len);
 +        for (o.chains[1..o.n_chains]) |*ch| ch.shadow = try tr.pick(t, g.slot, need_lim);
          o.start = g.start;
-         o.draws = g.draws;
-         o.sampling = g.sampling;
-@@ -255,19 +291,52 @@ pub const Tree = struct {
+         @memset(o.done[0..o.rows], false);
+         if (s.open) t.commitTaps(s, s.rows); // a window never kept keeps all its rows
+@@ -259,19 +296,52 @@ pub const Tree = struct {
          s.high = @max(s.high, s.hist.items.len);
      }
  
@@ -4724,20 +5539,21 @@ index 915cbbd5ab..344051d5fc 100644
          errdefer st.deinit();
          try tr.shadows.append(t.a, .{ .kv = st });
          const sh = &tr.shadows.items[tr.shadows.items.len - 1];
-@@ -283,10 +352,11 @@ pub const Tree = struct {
+@@ -287,10 +357,11 @@ pub const Tree = struct {
          return false;
      }
  
 -    /// After the launches: the slot's window is its main chain's, its tree waits for the keep.
+-    fn finish(tr: *Tree, t: *Target, slot: u32) void {
 +    /// After the launches: promote winning chain's taps immediately so post-verify GPU DSpark runs without waiting for keep.
-     fn finish(tr: *Tree, t: *Target, slot: u32) void {
++    fn finish(tr: *Tree, t: *Target, slot: u32, out: []const u32) void {
          const o = &tr.open[slot];
          const s = &t.slots[slot];
 +        const c = t.env.c;
          s.base = o.start;
          s.rows = o.chains[0].n;
          s.open = true;
-@@ -298,8 +368,49 @@ pub const Tree = struct {
+@@ -302,8 +373,49 @@ pub const Tree = struct {
          t.stats.rows += o.rows;
          tr.stats.trees += 1;
          if (slot < tr.stats.by_slot.len) tr.stats.by_slot[slot] += 1;
@@ -4747,7 +5563,7 @@ index 915cbbd5ab..344051d5fc 100644
 +        var plen: usize = 1;
 +        var cur: u32 = 0;
 +        while (plen < R) {
-+            const want = o.out[cur];
++            const want = out[cur];
 +            var found: ?u32 = null;
 +            for (1..o.rows) |row| {
 +                if (o.parents_all[row] == @as(i32, @intCast(cur)) and o.ids_all[row] == want) {
@@ -4783,12 +5599,12 @@ index 915cbbd5ab..344051d5fc 100644
 +            const win_src = win_ids[plen - win_take .. plen];
 +            @memcpy(lb[0..pre_src.len], pre_src);
 +            @memcpy(lb[pre_src.len..][0..win_src.len], win_src);
-+            @import("forward.zig").prefetchRows(&.{.{ .ids = o.out[cur..][0..1], .lookback = lb[0 .. pre_src.len + win_src.len] }}, l);
++            @import("forward.zig").prefetchRows(&.{.{ .ids = out[cur..][0..1], .lookback = lb[0 .. pre_src.len + win_src.len] }}, l);
 +        };
      }
  
      /// Keep `path` (tree rows from row 0): its chain's first rows; a shadow's kept rows are copied into the slot.
-@@ -313,6 +424,7 @@ pub const Tree = struct {
+@@ -317,6 +429,7 @@ pub const Tree = struct {
          if (path.len > ch.n) return error.NotAPath;
          for (path, ch.rows[0..path.len]) |r, row| if (r != row) return error.NotAPath;
          o.pending = false;
@@ -4796,7 +5612,7 @@ index 915cbbd5ab..344051d5fc 100644
          o.mapChain(k);
          const j = ch.shadow orelse return;
          const s = &t.slots[slot];
-@@ -321,10 +433,10 @@ pub const Tree = struct {
+@@ -325,10 +438,10 @@ pub const Tree = struct {
          const m: u32 = @intCast(path.len);
          copyRows(t.env.c, &s.kv, &sh.kv, o.start, o.start + m, false);
          for (s.kv.regions, sh.kv.regions) |d, x| if (d.inputs) |b| @memcpy(b.contents()[0..b.length()], x.inputs.?.contents()[0..b.length()]);
@@ -5194,16 +6010,30 @@ index 915f4bd7be..83dd81ba35 100644
  
  test "fp8 projection shapes omit indexer on non-index layers and include it when present" {
 diff --git a/zig/src/families/deepseek_v41/named_mxfp4.zig b/zig/src/families/deepseek_v41/named_mxfp4.zig
-index eb809a6dab..2044a3ffa9 100644
+index eb809a6dab..7d54720620 100644
 --- a/zig/src/families/deepseek_v41/named_mxfp4.zig
 +++ b/zig/src/families/deepseek_v41/named_mxfp4.zig
-@@ -169,6 +169,48 @@ fn packGroupMxfp4(vals: *const [32]f32, amax: f32, ds_slot: *u8, dw_dst: *[16]u8
+@@ -169,6 +169,69 @@ fn packGroupMxfp4(vals: *const [32]f32, amax: f32, ds_slot: *u8, dw_dst: *[16]u8
      for (0..16) |k| dw_dst[k] = q_best[2 * k] | (q_best[2 * k + 1] << 4);
  }
  
 +pub inline fn ue5m3ToF32(sc: u8) f32 {
 +    if (sc == 0) return 0.0;
 +    return @bitCast((@as(u32, sc) + 864) << 20);
++}
++
++const V8 = @Vector(8, f32);
++
++inline fn e2m1MagV8(a: V8) V8 {
++    var m: V8 = @splat(0.0);
++    m = @select(f32, a >= @as(V8, @splat(0.25)), @as(V8, @splat(0.5)), m);
++    m = @select(f32, a >= @as(V8, @splat(0.75)), @as(V8, @splat(1.0)), m);
++    m = @select(f32, a >= @as(V8, @splat(1.25)), @as(V8, @splat(1.5)), m);
++    m = @select(f32, a >= @as(V8, @splat(1.75)), @as(V8, @splat(2.0)), m);
++    m = @select(f32, a >= @as(V8, @splat(2.5)), @as(V8, @splat(3.0)), m);
++    m = @select(f32, a >= @as(V8, @splat(3.5)), @as(V8, @splat(4.0)), m);
++    m = @select(f32, a >= @as(V8, @splat(5.0)), @as(V8, @splat(6.0)), m);
++    return m;
 +}
 +
 +fn packGroupMxfp4Fine(vals: *const [32]f32, amax: f32, ds_slot: *u8, dw_dst: *[16]u8) void {
@@ -5217,27 +6047,34 @@ index eb809a6dab..2044a3ffa9 100644
 +    const c0: i32 = std.math.clamp(@as(i32, @intCast((u + 0x80000) >> 20)) - 864, 1, 255);
 +    const lo: u8 = @intCast(@max(1, c0 - 6));
 +    const hi: u8 = @intCast(@min(255, c0 + 2));
++    const a0: V8 = @abs(@as(V8, vals[0..8].*));
++    const a1: V8 = @abs(@as(V8, vals[8..16].*));
++    const a2: V8 = @abs(@as(V8, vals[16..24].*));
++    const a3: V8 = @abs(@as(V8, vals[24..32].*));
 +    var best_err: f32 = std.math.inf(f32);
 +    var best_c: u8 = @intCast(c0);
-+    var q_best: [32]u8 = undefined;
-+    var q_cur: [32]u8 = undefined;
 +    var cand: u16 = lo;
 +    while (cand <= hi) : (cand += 1) {
 +        const cc: u8 = @intCast(cand);
 +        const sc = ue5m3ToF32(cc);
 +        const inv = 1.0 / sc;
-+        var se: f32 = 0.0;
-+        for (0..32) |k| {
-+            var qv: f32 = undefined;
-+            q_cur[k] = f32ToE2M1(vals[k] * inv, &qv);
-+            const d = vals[k] - qv * sc;
-+            se += d * d;
-+        }
++        const sc_v: V8 = @splat(sc);
++        const inv_v: V8 = @splat(inv);
++        const d0 = a0 - e2m1MagV8(a0 * inv_v) * sc_v;
++        const d1 = a1 - e2m1MagV8(a1 * inv_v) * sc_v;
++        const d2 = a2 - e2m1MagV8(a2 * inv_v) * sc_v;
++        const d3 = a3 - e2m1MagV8(a3 * inv_v) * sc_v;
++        const se = @reduce(.Add, d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
 +        if (se < best_err) {
 +            best_err = se;
 +            best_c = cc;
-+            q_best = q_cur;
 +        }
++    }
++    const best_inv = 1.0 / ue5m3ToF32(best_c);
++    var q_best: [32]u8 = undefined;
++    for (0..32) |k| {
++        var qv: f32 = undefined;
++        q_best[k] = f32ToE2M1(vals[k] * best_inv, &qv);
 +    }
 +    ds_slot.* = best_c;
 +    for (0..16) |k| dw_dst[k] = q_best[2 * k] | (q_best[2 * k + 1] << 4);
@@ -5246,7 +6083,7 @@ index eb809a6dab..2044a3ffa9 100644
  pub fn quantBf16ToFp8Block(gpa: std.mem.Allocator, src: []const u8, rows: usize, cols: usize) !QuantPair {
      const w_out = try gpa.alignedAlloc(u8, .@"16", rows * cols);
      errdefer gpa.free(w_out);
-@@ -324,3 +366,90 @@ pub fn quantBf16ToMxfp4(gpa: std.mem.Allocator, src: []const u8, rows: usize, co
+@@ -324,3 +387,92 @@ pub fn quantBf16ToMxfp4(gpa: std.mem.Allocator, src: []const u8, rows: usize, co
      }
      return .{ .w = w_out, .s = s_out };
  }
@@ -5287,8 +6124,9 @@ index eb809a6dab..2044a3ffa9 100644
 +        }
 +    };
 +    const ctx: Ctx = .{ .sw = src_w, .ss = src_s, .dw = w_out, .ds = s_out, .rows = rows, .cols = cols, .groups = groups };
-+    const nt: usize = @min(@as(usize, 16), @max(@as(usize, 1), rows / 64));
-+    var threads: [16]?std.Thread = @splat(null);
++    const cpus: usize = std.Thread.getCpuCount() catch 16;
++    const nt: usize = @min(@as(usize, 32), @min(cpus, @max(@as(usize, 1), rows / 32)));
++    var threads: [32]?std.Thread = @splat(null);
 +    for (1..nt) |ti| threads[ti] = std.Thread.spawn(.{}, Ctx.run, .{ ctx, ti, nt }) catch null;
 +    ctx.run(0, nt);
 +    for (1..nt) |ti| if (threads[ti]) |t| t.join() else ctx.run(ti, nt);
@@ -5330,8 +6168,9 @@ index eb809a6dab..2044a3ffa9 100644
 +        }
 +    };
 +    const ctx: Ctx = .{ .src = src, .dw = w_out, .ds = s_out, .rows = rows, .cols = cols, .groups = groups };
-+    const nt: usize = @min(@as(usize, 16), @max(@as(usize, 1), rows / 64));
-+    var threads: [16]?std.Thread = @splat(null);
++    const cpus: usize = std.Thread.getCpuCount() catch 16;
++    const nt: usize = @min(@as(usize, 32), @min(cpus, @max(@as(usize, 1), rows / 32)));
++    var threads: [32]?std.Thread = @splat(null);
 +    for (1..nt) |ti| threads[ti] = std.Thread.spawn(.{}, Ctx.run, .{ ctx, ti, nt }) catch null;
 +    ctx.run(0, nt);
 +    for (1..nt) |ti| if (threads[ti]) |t| t.join() else ctx.run(ti, nt);
@@ -5350,7 +6189,7 @@ index 91393cc2d5..d64d67052a 100644
  pub const engram_host = @import("engram_host.zig");
  pub const engram_rows = @import("engram_rows.zig");
 diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
-index 7e861cc1b0..2e08a593f7 100644
+index f00cecb64a..4d96c405ed 100644
 --- a/zig/src/families/deepseek_v41/serve_lanes.zig
 +++ b/zig/src/families/deepseek_v41/serve_lanes.zig
 @@ -184,9 +184,9 @@ pub const Served = struct {
@@ -5365,9 +6204,12 @@ index 7e861cc1b0..2e08a593f7 100644
              if (calib_env.env("TF_DSV41_HYBRID_SPARK") == null and hr > backend.shape.block + 1) {
                  dset_in.hybrid = .{ .enabled = true, .max_rows = hr, .concave_copy = false, .copy_logistic = true, .contains = true };
                  if (calib_env.env("TF_DSV41_DRAFT_DEPTH") == null) dset_in.cap = @max(dset_in.cap, hr - 1);
-@@ -197,7 +197,7 @@ pub const Served = struct {
+@@ -195,9 +195,9 @@ pub const Served = struct {
+                 if (dset_in.cap >= hr) dset_in.cap = hr - 1;
+             }
          }
-         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dset_in, .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step, .solo_step_rows = backend.solo_prefill_step });
+-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dset_in, .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step, .solo_step_rows = backend.solo_prefill_step });
++        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dset_in, .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 0, .steps = backend.steps, .step_rows = backend.prefill_step, .solo_step_rows = backend.solo_prefill_step });
          s.arena = std.heap.ArenaAllocator.init(gpa);
 -        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), backend.forward_rows, @min(15, backend.forward_rows - 1));
 +        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), backend.forward_rows, @min(31, backend.forward_rows - 1));
@@ -5399,10 +6241,10 @@ index 790a987cd3..f102085ec8 100644
      .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
      .{ .name = "TF_DSV41_ENGRAM_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's packed Engram tables" },
 diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
-index cdbc255042..01a16bc6a7 100644
+index 426793e0bc..9e2e323d4d 100644
 --- a/zig/src/server/cli.zig
 +++ b/zig/src/server/cli.zig
-@@ -483,7 +483,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+@@ -506,7 +506,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
          const n = try int(u, a, name, v);
          if (n < 0) return fail(u, a, "argument --compact-keep: expected a token count from 0: '{s}'", .{v});
          out.compact_keep = @intCast(n);
@@ -6186,10 +7028,10 @@ index 0000000000..95abf7594e
 +    }
 +};
 diff --git a/zig/tests/contract/metal_mapping_test.zig b/zig/tests/contract/metal_mapping_test.zig
-index 982e3d873c..7172ba2fd8 100644
+index 985fc9baee..32c2874729 100644
 --- a/zig/tests/contract/metal_mapping_test.zig
 +++ b/zig/tests/contract/metal_mapping_test.zig
-@@ -393,20 +393,34 @@ test "Metal launch map: the opt-in TF_DSV41_EXL3_EXACT launches are mapped, the
+@@ -393,20 +393,24 @@ test "Metal launch map: the opt-in TF_DSV41_EXL3_EXACT launches are mapped, the
      try std.testing.expectEqual(@as(usize, 11), count);
  }
  
@@ -6201,34 +7043,22 @@ index 982e3d873c..7172ba2fd8 100644
      for (registry.all_metal) |d| {
 -        if (!std.mem.startsWith(u8, d.name, "dsv41 attn nax ")) continue;
 -        count += 1;
--        try launches.requireMapped(d);
++        const is_attn = std.mem.startsWith(u8, d.name, "dsv41 attn nax ");
++        if (!is_attn and !std.mem.startsWith(u8, d.name, "dsv41 xdec ")) continue;
+         try launches.requireMapped(d);
 -        try std.testing.expectEqual(@as(u32, 128), d.threads);
 -        try std.testing.expectEqual(@as(u32, 128), d.reserved);
 -        try std.testing.expectEqual(@as(u32, 8320), d.tg_memory);
 -        try std.testing.expect(!d.offline);
--        try std.testing.expect(!launches.supported(.{ .units = false }, d));
--        try std.testing.expect(launches.supported(.{ .units = true }, d));
-+        if (std.mem.startsWith(u8, d.name, "dsv41 attn nax ")) {
-+            attn_count += 1;
-+            try launches.requireMapped(d);
-+            const is_merge = std.mem.indexOf(u8, d.name, " merge ") != null;
-+            const want_threads: u32 = if (is_merge) 256 else 128;
-+            const want_tg: u32 = if (is_merge) 0 else 8448;
-+            try std.testing.expectEqual(want_threads, d.threads);
-+            try std.testing.expectEqual(d.threads, d.reserved);
-+            try std.testing.expectEqual(want_tg, d.tg_memory);
-+            try std.testing.expect(!d.offline);
-+            try std.testing.expect(!launches.supported(.{ .units = false }, d));
-+            try std.testing.expect(launches.supported(.{ .units = true }, d));
-+        } else if (std.mem.startsWith(u8, d.name, "dsv41 xdec ")) {
-+            xdec_count += 1;
-+            try launches.requireMapped(d);
-+            try std.testing.expectEqual(@as(u32, 256), d.threads);
-+            try std.testing.expectEqual(@as(u32, 256), d.reserved);
-+            try std.testing.expect(!d.offline);
-+            try std.testing.expect(!launches.supported(.{ .units = false }, d));
-+            try std.testing.expect(launches.supported(.{ .units = true }, d));
-+        }
+-        try std.testing.expect(!launches.supported(.{ .units = false }, d, false));
++        const is_merge = is_attn and std.mem.indexOf(u8, d.name, " merge ") != null;
++        const want_threads: u32 = if (is_attn and !is_merge) 128 else 256;
++        try std.testing.expectEqual(want_threads, d.threads);
++        try std.testing.expectEqual(d.threads, d.reserved);
++        if (is_attn) try std.testing.expectEqual(@as(u32, if (is_merge) 0 else 8448), d.tg_memory);
++        try std.testing.expect(!d.offline and !launches.supported(.{ .units = false }, d, false));
+         try std.testing.expect(launches.supported(.{ .units = true }, d, false));
++        if (is_attn) attn_count += 1 else xdec_count += 1;
      }
 -    try std.testing.expectEqual(@as(usize, 2), count);
 +    try std.testing.expectEqual(@as(usize, 5), attn_count);
@@ -6260,10 +7090,10 @@ index 00d62f3cb1..b53c20f002 100644
                  try n.walk(a, ft, &@field(v, fname), try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, fname }));
              },
 diff --git a/zig/tests/dsv41_metal/turbo_bytes_test.zig b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-index 0240cc601d..f040ec1ed9 100644
+index 0240cc601d..56b83d72f5 100644
 --- a/zig/tests/dsv41_metal/turbo_bytes_test.zig
 +++ b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-@@ -469,3 +469,122 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
+@@ -469,3 +469,217 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
      }
      try std.testing.expectEqual(@as(usize, 0), b.bad);
  }
@@ -6360,6 +7190,44 @@ index 0240cc601d..f040ec1ed9 100644
 +        b.same("xdec down tier", rows, tk * k, dn);
 +        b.same("xdec down metal4.0", rows, tk * k, .{ dn[0], dn40 });
 +    }
++    // 2b. xdec NAX (>16 rows) 10 KiB up_nax + 1-weight-pass r32 down_nax vs 16-row NAX slices
++    for ([_]u32{ 23, 24, 32 }) |rows| {
++        const npairs = rows * tk;
++        const x = try b.bf16(rows * k);
++        const slots_all = try b.raw(ex_n * 3 * 4);
++        slots_all.buf.slice(u32, 3)[0] = 0;
++        slots_all.buf.slice(u32, 3)[1] = 0;
++        slots_all.buf.slice(u32, 3)[2] = rows;
++        const slots_half = try b.raw(ex_n * 3 * 4);
++        slots_half.buf.slice(u32, 6)[0] = 0;
++        slots_half.buf.slice(u32, 6)[1] = 0;
++        slots_half.buf.slice(u32, 6)[2] = 16;
++        slots_half.buf.slice(u32, 6)[3] = 0;
++        slots_half.buf.slice(u32, 6)[4] = 16;
++        slots_half.buf.slice(u32, 6)[5] = rows - 16;
++        const nslots1 = try b.raw(4);
++        nslots1.buf.slice(u32, 1)[0] = 1;
++        const nslots2 = try b.raw(4);
++        nslots2.buf.slice(u32, 1)[0] = 2;
++        const pairs = try b.raw(npairs * 4);
++        for (0..rows) |r| pairs.buf.slice(u32, npairs)[r] = @intCast(r * tk);
++        const rw = try b.f32s(npairs);
++        const act = try b.pair(npairs * n * 2);
++        const dn = try b.pair(npairs * k * 2);
++        const rt1: pl.experts.Route = .{ .ids = cv(pl.experts.Ref, pairs), .weights = cv(pl.experts.Ref, rw), .slots = cv(pl.experts.Ref, slots_all), .nslots = cv(pl.experts.Ref, nslots1), .pairs = cv(pl.experts.Ref, pairs), .where = cv(pl.experts.Ref, pairs) };
++        const rt2: pl.experts.Route = .{ .ids = cv(pl.experts.Ref, pairs), .weights = cv(pl.experts.Ref, rw), .slots = cv(pl.experts.Ref, slots_half), .nslots = cv(pl.experts.Ref, nslots2), .pairs = cv(pl.experts.Ref, pairs), .where = cv(pl.experts.Ref, pairs) };
++        const cl: pl.experts.Call = .{ .rows = rows, .k = k, .n = n, .experts = ex_n, .topk = tk };
++        const s = b.open();
++        pl.experts.use(s.e, &.{wbuf.buf});
++        pl.xdec.encodeUp(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab), rt2, cv(pl.experts.Ref, act[0]), cl, 7.0);
++        pl.xdec.encodeUp(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab), rt1, cv(pl.experts.Ref, act[1]), cl, 7.0);
++        s.e.barrier();
++        pl.xdec.encodeDown(xd, s.e, cv(pl.experts.Ref, act[1]), cv(pl.experts.Ref, tab), rt2, cv(pl.experts.Ref, dn[0]), cl);
++        pl.xdec.encodeDown(xd, s.e, cv(pl.experts.Ref, act[1]), cv(pl.experts.Ref, tab), rt1, cv(pl.experts.Ref, dn[1]), cl);
++        try Bench.close(s);
++        b.same("xdec up_nax 10KiB vs split", rows, tk * n, act);
++        b.same("xdec down_nax r32 vs split", rows, tk * k, dn);
++    }
 +    for ([_]u32{ 1, 4, 16 }) |rows| {
 +        const x = try b.bf16(rows * 512);
 +        const gw = try b.bf16(384 * 512);
@@ -6379,6 +7247,63 @@ index 0240cc601d..f040ec1ed9 100644
 +        try Bench.close(s);
 +        b.same("route_turbo picks", rows, 6 * 2, pk);
 +        b.same("route_turbo weights", rows, 6 * 2, wt);
++    }
++    if (try pl.mxfp4_nax_dec.Pipelines.load(b.device)) |mp_val| {
++        var mp = mp_val;
++        defer mp.deinit();
++        const mk: u32 = 512;
++        const mn: u32 = 256;
++        const w_ref = try b.raw(mn * (mk / 2));
++        const s_ref = try b.raw(mn * (mk / 32));
++        const w2_ref = try b.raw(mn * (mk / 2));
++        const s2_ref = try b.raw(mn * (mk / 32));
++        for (w_ref.buf.slice(u8, mn * (mk / 2))) |*byte| byte.* = b.rng.random().int(u8);
++        for (s_ref.buf.slice(u8, mn * (mk / 32))) |*byte| byte.* = @truncate(118 + (b.rng.random().int(u8) & 15));
++        for (w2_ref.buf.slice(u8, mn * (mk / 2))) |*byte| byte.* = b.rng.random().int(u8);
++        for (s2_ref.buf.slice(u8, mn * (mk / 32))) |*byte| byte.* = @truncate(118 + (b.rng.random().int(u8) & 15));
++        const fp = pl.fp8;
++        const pos_buf = try b.raw(40 * 4);
++        for (pos_buf.buf.slice(i32, 40), 0..) |*pv, i| pv.* = @intCast(i + 3);
++        const cs_buf = try b.f32s(64 * 64);
++        for ([_]u32{ 19, 24, 32, 37 }) |rows| {
++            const x = try b.bf16(rows * mk);
++            const yf = try b.pair(rows * mn * 4);
++            const yb = try b.pair(rows * mn * 2);
++            const yr = try b.pair(rows * mn * 2);
++            const ya = try b.pair(rows * mn * 2);
++            const yd1 = try b.pair(rows * mn * 2);
++            const yd2 = try b.pair(rows * mn * 2);
++            const s = b.open();
++            try pl.mxfp4_nax_dec.encode(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yf[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .f32 }, .{});
++            try pl.mxfp4_nax_dec.encode(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yb[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{});
++            try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yr[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{ .head_dim = 128, .positions = 64, .pos = cv(fp.Ref, pos_buf), .table = cv(fp.Ref, cs_buf) });
++            try pl.mxfp4_nax_dec.encodeActq(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, ya[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{}, .{ .y_stride = mn });
++            try pl.mxfp4_nax_dec.encodeDual(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yd1[1]), mn, cv(fp.Ref, w2_ref), cv(fp.Ref, s2_ref), cv(fp.Ref, yd2[1]), mn, mk, rows);
++            var r0: u32 = 0;
++            while (r0 < rows) : (r0 += 16) {
++                const nr = @min(@as(u32, 16), rows - r0);
++                const xr: fp.Ref = .{ .buf = x.buf, .off = x.off + @as(usize, r0) * mk * 2 };
++                const yfr: fp.Ref = .{ .buf = yf[0].buf, .off = yf[0].off + @as(usize, r0) * mn * 4 };
++                const ybr: fp.Ref = .{ .buf = yb[0].buf, .off = yb[0].off + @as(usize, r0) * mn * 2 };
++                const yrr: fp.Ref = .{ .buf = yr[0].buf, .off = yr[0].off + @as(usize, r0) * mn * 2 };
++                const yar: fp.Ref = .{ .buf = ya[0].buf, .off = ya[0].off + @as(usize, r0) * mn * 2 };
++                const yd1r: fp.Ref = .{ .buf = yd1[0].buf, .off = yd1[0].off + @as(usize, r0) * mn * 2 };
++                const yd2r: fp.Ref = .{ .buf = yd2[0].buf, .off = yd2[0].off + @as(usize, r0) * mn * 2 };
++                const pr: fp.Ref = .{ .buf = pos_buf.buf, .off = pos_buf.off + @as(usize, r0) * 4 };
++                try pl.mxfp4_nax_dec.encode(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yfr, .{ .k = mk, .n = mn, .rows = nr, .out = .f32 }, .{});
++                try pl.mxfp4_nax_dec.encode(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), ybr, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{});
++                try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yrr, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{ .head_dim = 128, .positions = 64, .pos = pr, .table = cv(fp.Ref, cs_buf) });
++                try pl.mxfp4_nax_dec.encodeActq(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yar, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{}, .{ .y_stride = mn });
++                try pl.mxfp4_nax_dec.encodeDual(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yd1r, mn, cv(fp.Ref, w2_ref), cv(fp.Ref, s2_ref), yd2r, mn, mk, nr);
++            }
++            try Bench.close(s);
++            b.same("mxfp4 nax32_r32 f32", rows, mn, yf);
++            b.same("mxfp4 nax32_r32 bf16", rows, mn, yb);
++            b.same("mxfp4 nax32_r32 rope", rows, mn, yr);
++            b.same("mxfp4 nax32_r32 actq", rows, mn, ya);
++            b.same("mxfp4 dual_nax32_r32 y1", rows, mn, yd1);
++            b.same("mxfp4 dual_nax32_r32 y2", rows, mn, yd2);
++        }
 +    }
 +    try std.testing.expectEqual(@as(usize, 0), b.bad);
 +}
