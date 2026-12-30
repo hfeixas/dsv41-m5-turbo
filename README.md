@@ -1,6 +1,6 @@
 # dsv41-m5-turbo
 
-High-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`: MXFP4 MoE + FP8 dense + 3-stage DSpark drafter + 2x 91.5 GiB Engram tables)** at **up to `275.6 tok/s` single-stream coding**, **`182.6 tok/s` 320-tok Python**, **`310.8 tok/s` wall (`319.3 tok/s` active sum) 4-stream concurrent aggregate**, **`382.2 – 397.7 tok/s` wall (`438.0 tok/s` active sum) 8-stream 256-tok aggregate**, **`405.3 tok/s` wall (`440.3 tok/s` active sum) 8-stream 512-tok aggregate**, and **`~12–14 s` cold boot** on a single **Apple M5 Ultra (512 GB unified memory)** with **1M context** and **multimodal vision** enabled.
+High-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`: MXFP4 MoE + FP8 dense + 3-stage DSpark drafter + 2x 91.5 GiB Engram tables)** at **up to `275.6 tok/s` single-stream coding**, **`185.5 tok/s` 320-tok Python**, **`328.5 tok/s` wall (`344.3 tok/s` active sum) 4-stream concurrent aggregate**, **`396.9 tok/s` wall (`448.9 tok/s` active sum) 8-stream 256-tok aggregate**, **`417.1 tok/s` wall (`460.7 tok/s` active sum) 8-stream 512-tok aggregate**, and **`~12–14 s` cold boot** on a single **Apple M5 Ultra (512 GB unified memory)** with **1M context** and **multimodal vision** enabled.
 
 > **Disclaimer:** Upstream [TensorFold](https://github.com/ashhart/TensorFold) enforces strict *"Zero lossy, everywhere"* 0-ULP bit-identical arithmetic and `drafted == plain` token parity. This repository packages an **unofficial, slightly lossy local speed recipe** alongside the strictly 0-ULP Metal 4 NAX kernel patches submitted upstream ([#12532](https://github.com/ashhart/TensorFold/pull/12532), [#12644](https://github.com/ashhart/TensorFold/pull/12644)).
 
@@ -11,12 +11,12 @@ High-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (`de
 | Workload | Turbo Recipe (Lossy + 0-ULP) | Upstream 0-ULP (`#12644`) | Details |
 | :--- | :---: | :---: | :--- |
 | **Executable Python (`merge_intervals`, `DP`, `TopoSort`, `LRU`, `Dijkstra`, `T=0`)** | **`216.4 – 275.6 tok/s`** | — | Verified executable (`14/14` accuracy gate PASS solo & 8-stream) |
-| **320-tok Python (`LRU cache + tests`, `T=0`)** | **`181.0 – 182.6 tok/s`** | `83.7 tok/s` (`code_greedy`) | `75.8 – 77.0%` draft acceptance (`4.49 – 4.62 tok/round`) |
-| **320-tok TypeScript (`TaskQueue + tests`, `T=0`)** | **`160.7 – 163.3 tok/s`** | — | `68.1 – 71.3%` draft acceptance (`3.94 – 3.99 tok/round`) |
-| **Reasoning (`bat & ball`, `T=0`, `effort="high"`)** | **`142.7 – 146.3 tok/s`** | `104.3 tok/s` (`reasoning_greedy`) | Verified exact answer (`5 cents`) |
-| **Agentic Go code + plan (`T=1`, `effort="high"`)** | **`139.4 – 142.7 tok/s`** | — | `64.9%+` acceptance (`3.33 tok/round`) under sampled high-effort thinking |
-| **Prose (`T=0`, 256 tok)** | **`116.1 – 117.8 tok/s`** | `75.6 tok/s` (`prose_greedy`) | **`~3–4 ms` warm cached TTFT** (`--prompt-cache-gib 32`) |
-| **Full 9-run `decode1214` mixed suite (`2,944` tok)** | **`127.1 – 129.7 tok/s`** | — | **`22.22 ms/round`** average (`2.82 tok/round`, `61.9%` acceptance) |
+| **320-tok Python (`LRU cache + tests`, `T=0`)** | **`182.6 – 185.5 tok/s`** | `83.7 tok/s` (`code_greedy`) | `75.8 – 77.0%` draft acceptance (`4.49 – 4.62 tok/round`) |
+| **320-tok TypeScript (`TaskQueue + tests`, `T=0`)** | **`152.3 – 163.3 tok/s`** | — | `59.8 – 71.3%` draft acceptance (`3.67 – 3.99 tok/round`) |
+| **Reasoning (`bat & ball`, `T=0`, `effort="high"`)** | **`146.3 – 155.4 tok/s`** | `104.3 tok/s` (`reasoning_greedy`) | Verified exact answer (`5 cents`) |
+| **Agentic Go code + plan (`T=1`, `effort="high"`)** | **`135.4 – 142.7 tok/s`** | — | `61.1 – 64.9%+` acceptance (`3.02 – 3.33 tok/round`) under sampled high-effort thinking |
+| **Prose (`T=0`, 256 tok)** | **`117.8 – 124.6 tok/s`** | `75.6 tok/s` (`prose_greedy`) | **`~3–4 ms` warm cached TTFT** (`--prompt-cache-gib 32`) |
+| **Full 9-run `decode1214` mixed suite (`2,944` tok)** | **`127.9 – 129.7 tok/s`** | — | **`21.61 ms/round`** average (`2.76 tok/round`, `59.7%` acceptance) |
 | **Cold server boot to `/health` 200 OK** | **`12.1 – 16.0 s`** | `~275 s` (scalar UE5M3) | **`~20x` faster cold boot** via `@Vector(8, f32)` SIMD MXFP4 quantization |
 
 ---
@@ -29,15 +29,15 @@ When single-stream decode saturates unified DRAM bandwidth (`~601 GB/s` sustaine
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **1 stream** (`--parallel 8`) | Code (`T=0`, 256 tok) | **`174.6 tok/s`** (`175.5` decode) | **`175.5 tok/s`** | `75.4%` | `4.32` |
 | **2 streams** (`--parallel 8`) | Code (`T=0`, 2x 256 tok) | **`230.9 tok/s`** | **`237.6 tok/s`** | `74.1%` | `4.11` |
-| **4 streams** (`--parallel 8`) | Code (`T=0`, 4x 256 tok) | **`310.8 tok/s`** | **`319.3 tok/s`** | `76.4%` | `4.06` |
+| **4 streams** (`--parallel 4 / 8`) | Code (`T=0`, 4x 256 tok) | **`308.1 – 328.5 tok/s`** | **`344.3 tok/s`** | `77.0%` | `3.89 – 4.06` |
 | **4 streams** (`--parallel 8`) | Mixed (`T=0` + `T=1`, 4x 256 tok) | **`221.6 tok/s`** | **`257.1 tok/s`** | `70.2%` | `2.62` |
-| **8 streams** (`--parallel 8`) | Code (`T=0`, 8x 256 tok) | **`382.2 – 397.7 tok/s`** | **`438.0 tok/s`** | `77.6%` | `3.80` |
-| **8 streams** (`--parallel 8`) | Code (`T=0`, 8x 512 tok) | **`405.3 tok/s`** | **`440.3 tok/s`** | `78.4%` | `4.27` |
-| **8 streams** (`--parallel 8`) | Mixed (`T=0` + `T=1`, 8x 256 tok) | **`274.0 – 276.2 tok/s`** | **`326.7 tok/s`** | `69.4%` | `2.48` |
+| **8 streams** (`--parallel 8`) | Code (`T=0`, 8x 256 tok) | **`379.4 – 397.7 tok/s`** | **`448.9 tok/s`** | `78.1%` | `3.78` |
+| **8 streams** (`--parallel 8`) | Code (`T=0`, 8x 512 tok) | **`413.4 – 417.1 tok/s`** | **`460.7 tok/s`** | `80.6%` | `4.23` |
+| **8 streams** (`--parallel 8`) | Mixed (`T=0` + `T=1`, 8x 256 tok) | **`272.1 – 276.2 tok/s`** | **`326.7 tok/s`** | `70.8%` | `2.48` |
 
 Calibrated target verification latency across row counts (`TF_DSV41_CALIB=zig`, 4-slot calibration up to 64 rows):
-- `1 / 2 / 4 / 6 / 8 / 16 / 17 / 24 / 32 / 48 / 64` rows: **`12.9 / 15.5 / 19.9 / 22.8 / 26.0 / 37.7 / 38.5 / 44.1 / 51.4 / 60.0 / 69.4 ms`** (down from `82.9 ms` at 64 rows — **`-13.5 ms` / `-16.3%` faster end-to-end!**)
-- Marginal row slope drops from `~1.6 ms/row` (`2–16` rows) down to **`~0.86 ms/row`** (`17–32` rows) and **`~0.56 ms/row`** (`33–64` rows) thanks to `256T` `KS=8` `execution_simdgroup` Metal 4 NAX MoE up/down (`count >= 5`), 4-bucket GPU-indirect `xdec` dispatch (`1`, `2`, `3..4`, `>=5`), static-extent Metal 4 NAX slices (eliminating `dynamic_extent` overhead), and multi-stream Coalesced Top-P routing.
+- `1 / 2 / 4 / 6 / 8 / 16 / 17 / 24 / 32 / 48 / 64` rows: **`12.8 / 15.3 / 19.4 / 22.4 / 25.4 / 35.6 / 36.4 / 41.9 / 48.9 / 58.5 / 68.1 ms`** (`draft = 2.23 ms`; down from `82.9 ms` at 64 rows — **`-14.8 ms` / `-17.9%` faster end-to-end!**)
+- Marginal row slope drops from `~1.5 ms/row` (`2–16` rows) down to **`~0.83 ms/row`** (`17–32` rows) and **`~0.60 ms/row`** (`33–64` rows) thanks to `N_TILE=16` (`8 KiB` TGSM -> `4 TGs/core`) Metal 4 NAX dense MXFP4 `r8/r16/r32/r64` kernels, `256T` `KS=8` `execution_simdgroup` Metal 4 NAX MoE up/down (`count >= 5`), 4-bucket GPU-indirect `xdec` dispatch (`1`, `2`, `3..4`, `>=5`), static-extent Metal 4 NAX slices, and multi-stream Coalesced Top-P routing.
 - **Accuracy gate**: Passes **14/14** hard checks (exact multi-digit & modular math, logic riddles, strict JSON schema, 5 executable Python benchmarks with `assert`s, multi-turn recall, vision PNG) both **solo** and **under concurrent 8-stream load**.
 
 > **Concurrency vs. RAM Tip:** `--parallel 4 --context 1048576 --prompt-cache-gib 32` keeps `~328 GiB` wired with `3–5 GiB` free headroom on 512 GB. For `--parallel 8`, run `PARALLEL=8 PROMPT_CACHE_GIB=16 ./serve.sh` (automatically enables `TF_DSV41_DEPTH_FAIR=1.5` to pull straggler streams in and maximize 8-stream wall-clock aggregate).
@@ -78,7 +78,7 @@ python3 bench/bench_multistream.py --mode scale8   # requires PARALLEL=8
 ### Part A — Strictly 0-ULP Lossless Optimizations
 - **256-Thread Coalesced CSA2 NAX Split-K Merge + Fused `act_quant`** ([#12532](https://github.com/ashhart/TensorFold/pull/12532)): Fuses 0-ULP E4M3 `act_quant` and `[G, R, 4096]` group transpose directly into the 256-thread Split-K attention merge.
 - **`256T` `KS=8` `execution_simdgroup` Metal 4 NAX MoE + 4-Bucket GPU-Indirect `xdec` Dispatch (`1`, `2`, `3..4`, `>=5`) + Static NAX Slices**: Replaces `128T` `execution_simdgroups<4>` in `xdec_up_nax` & `xdec_down_nax` with `256T` `KS=8` single-SG K-sliced Metal 4 NAX (`24 KiB` / `16 KiB` TGSM, 1-pass `r32` tiles, up to `1053 GB/s`), eliminates `dynamic_extent` slice penalties across dense & MoE NAX kernels, and partitions active experts into exact GPU-indirect buckets (`1 -> r1`, `2 -> r2`, `3..4 -> r4`, `>=5 -> KS=8 NAX`) with zero wasted empty threadgroups (`0` byte diffs verified across `rows = 1..64`).
-- **Single-Pass 32-Row Dense NAX (`tf_dsv41_mxfp4_nax32_r32` & `dual_nax32_r32`) + Static Padded Slices**: Holds two `MT=16` cooperative-tensor accumulators sharing `16 KiB` `wt[8][32*32]` (2 TGs/core) with bounds-checked static `slice<32, MT>` so `3..64`-row batches read dense weights and the `351.6 MB` LM head at full NAX throughput (`0` byte diffs verified in `test-dsv41-turbo-bytes`).
+- **`N_TILE=16` (`4 TGs/core`) Metal 4 NAX Dense MXFP4 `r8/r16/r32/r64` & Dual Kernels + Static Padded Slices**: Halves TGSM per threadgroup from `16 KiB` to `8 KiB` (`4 TGs/core` occupancy, 2x threadgroups, zero register spill across `1/2/4` `MT=16` cooperative-tensor accumulators) with bounds-checked static `slice<32, MT>` and fused RoPE so `3..64`-row batches (including 1-pass `R=33..64` `r64` and `40`-row 8-stream `dspark_head`) read dense weights and the `351.6 MB` LM head at peak NAX throughput (`0` byte diffs verified across all 88 standalone cases and `test-dsv41-turbo-bytes`).
 - **64-Row Launch Window + Partial-Hit Speculative Drafting & Early Chain Rescue + Metal 4 NAX DSpark Attention & Markov `NAX8`**: Lifts `launch_rows.max_rows` from `32` to `64` (4-slot `verify[1..64]` calibration) so 8 concurrent streams run full 7-token DSpark blocks and up to 64 verified rows/round; rescues already-computed behind-the-verify `early` & `spec` proposals per slot (`Spec.takePartial`, partial `Early.collect`, partial `Pass.begin`/`collect`, plus multi-stream copy-draft/depth-0 chain co-riding), cutting fallback drafter passes by **`-72%`** (`43 -> 12`) and slashing 8-stream round seam p95 by **`-46%`** (`11.18 -> 6.03 ms`); accelerates 3-stage DSpark bidirectional attention with 16-head KV-sharing Metal 4 NAX (`tf_dsv41_attn_dspark_nax_bf16`, `1.7x–3.2x` faster across `1..8` asks); routes `asks == 1` GPU Markov to SLC-resident `33.1 MB` INT8 `w2`, `asks == 2..8` to static `matmul2d(8, 64, 256)` BF16 NAX (`tf_dsv41_markov_z_nax8_*`, `1.96x` faster at 4 asks), and `asks > 8` to `matmul2d(16, 64, 256)` NAX.
 - **Interactive QoS Scheduling on macOS**: Sets `QOS_CLASS_USER_INTERACTIVE` on the Metal decode `LaneHost` and Engram reader threads to prevent command-buffer encoding bubbles under background CPU contention.
 - **Short-Context (`keys <= 512`) Sparse-Indexer Bypass & Persistent Logprob Pool** ([#12644](https://github.com/ashhart/TensorFold/pull/12644)): Skips indexer scoring when all keys fit `tf_topk512`'s identity branch and parallelizes host logprob computation.
