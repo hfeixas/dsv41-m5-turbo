@@ -521,7 +521,7 @@ index a076db2d0b..531272dca2 100644
    if (tid < s.block) {
      plan[j * s.block + tid] = from[2u * TF_MAX_ROWS + tid];
 diff --git a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
-index 5a8ff01792..734154da4c 100644
+index 5a8ff01792..0a34317e56 100644
 --- a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 +++ b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 @@ -1,9 +1,12 @@
@@ -688,7 +688,7 @@ index 5a8ff01792..734154da4c 100644
 -      a1[r] = xdec_scaled_fma(p1[r], s1, a1[r]);
 -      a3[r] = xdec_scaled_fma(p3[r], s3, a3[r]);
 +  uint g = c;
-+  if constexpr (RP == 1u) {
++  if constexpr (RP <= 4u) {
 +    if (TF_CTL == 0) {
 +      for (; g + 8u < G; g += 16u) {
 +        const uint4 q1a = *(const device uint4*)(w1p + 16u * g);
@@ -696,19 +696,19 @@ index 5a8ff01792..734154da4c 100644
 +        const uint4 q1b = *(const device uint4*)(w1p + 16u * (g + 8u));
 +        const uint4 q3b = *(const device uint4*)(w3p + 16u * (g + 8u));
 +        const uchar s1a = w1s[g], s3a = w3s[g], s1b = w1s[g + 8u], s3b = w3s[g + 8u];
-+        float p1[1], p3[1];
-+        xdec_dot32_dual<1>(q1a, q3a, X4, xoff, g, p1, p3);
-+        xdec_scaled_fma_multi<1>(p1, s1a, a1);
-+        xdec_scaled_fma_multi<1>(p3, s3a, a3);
-+        xdec_dot32_dual<1>(q1b, q3b, X4, xoff, g + 8u, p1, p3);
-+        xdec_scaled_fma_multi<1>(p1, s1b, a1);
-+        xdec_scaled_fma_multi<1>(p3, s3b, a3);
++        float p1[RP], p3[RP];
++        xdec_dot32_dual<RP>(q1a, q3a, X4, xoff, g, p1, p3);
++        xdec_scaled_fma_multi<RP>(p1, s1a, a1);
++        xdec_scaled_fma_multi<RP>(p3, s3a, a3);
++        xdec_dot32_dual<RP>(q1b, q3b, X4, xoff, g + 8u, p1, p3);
++        xdec_scaled_fma_multi<RP>(p1, s1b, a1);
++        xdec_scaled_fma_multi<RP>(p3, s3b, a3);
 +      }
 +    }
 +  }
 +  for (; g < G; g += 8u) {
 +    if (TF_CTL == 2 && g + 1u == G) continue;
-+    if constexpr (DUAL || RP <= 2u) {
++    if constexpr (DUAL || RP <= 4u) {
 +      const uint4 q1 = *(const device uint4*)(w1p + 16u * g);
 +      const uint4 q3 = *(const device uint4*)(w3p + 16u * g);
 +      const uchar s1 = w1s[g], s3 = w3s[g];
@@ -729,7 +729,7 @@ index 5a8ff01792..734154da4c 100644
      }
    }
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
-@@ -161,264 +255,641 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
+@@ -161,264 +255,962 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
    }
    threadgroup_barrier(mem_flags::mem_threadgroup);
    if (sg < RP) xdec_quant_row32(sm_v + sg * 32u, act + ulong(first + sg) * a.N + n0, lane);
@@ -794,7 +794,7 @@ index 5a8ff01792..734154da4c 100644
 +  threadgroup float sm_v[32];
 +  xdec_up_dispatch<1>(X, table, slots, nslots, pairs, rweights, act, a, tg, sg, lane, sm_v);
 +}
- 
++
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_r2(
 +    device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
 +    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
@@ -805,7 +805,7 @@ index 5a8ff01792..734154da4c 100644
 +  threadgroup float sm_v[64];
 +  xdec_up_dispatch<2>(X, table, slots, nslots, pairs, rweights, act, a, tg, sg, lane, sm_v);
 +}
-+
+ 
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_r4(
 +    device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
 +    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
@@ -970,7 +970,10 @@ index 5a8ff01792..734154da4c 100644
 -      if (row < nr) sm_out[row * 32u + col] = xdec_swiglu(acc1[i], acc3[i], a.limit, rweights[pairs[first + r0 + row]]);
 +      const uint r = uint(idx[1]);
 +      if (r < nr) red[(sg * uint(MT) + r) * 32u + uint(idx[0])] = acc1[i];
-+    }
+     }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    for (uint r = sg; r < nr; r += 4u) xdec_quant_row32(sm_out + r * 32u, act + ulong(first + r0 + r) * a.N + n0, lane);
+-    if (r0 + uint(MT) < count) threadgroup_barrier(mem_flags::mem_threadgroup);
 +  } else {
 +    for (uint o = lane; o < nr * 32u; o += 32u) red[sg * uint(MT) * 32u + o] = 0.0f;
 +  }
@@ -1001,11 +1004,13 @@ index 5a8ff01792..734154da4c 100644
 +                     ((red[(4u * uint(MT) + lr) * 32u + c] + red[(5u * uint(MT) + lr) * 32u + c]) +
 +                      (red[(6u * uint(MT) + lr) * 32u + c] + red[(7u * uint(MT) + lr) * 32u + c]));
 +    tmp1[o] = xdec_swiglu(tmp1[o], v3, a.limit, rweights[pairs[first + lr]]);
-+  }
+   }
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
 +  for (uint r = sg; r < nr; r += 8u) xdec_quant_row32(tmp1 + r * 32u, act + ulong(first + r) * a.N + n0, lane);
-+}
-+
+ }
+ 
+-// 128-thread (4-SG) double-buffered BK=64 NAX (8x32x64 for count<=8, 16x32x64 for count>8: 1 weight pass).
+-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_up_nax(
 +// 1-weight-pass 32-row KS=8 up+gate NAX (two MT=16 halves sharing w1/w3 reads in 24 KiB TGSM).
 +inline void xdec_up_nax_body_r32(device const bfloat* X, XdecExpertPtrs w, device const uint* pairs,
 +                                 device const float* rweights, device bfloat* act,
@@ -1079,11 +1084,8 @@ index 5a8ff01792..734154da4c 100644
 +      if (g == sg) op_mul.run(tX, tW, acc3_0);
 +      else op_mac.run(tX, tW, acc3_0);
 +      if (gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
-     }
--    threadgroup_barrier(mem_flags::mem_threadgroup);
--    for (uint r = sg; r < nr; r += 4u) xdec_quant_row32(sm_out + r * 32u, act + ulong(first + r0 + r) * a.N + n0, lane);
--    if (r0 + uint(MT) < count) threadgroup_barrier(mem_flags::mem_threadgroup);
-   }
++    }
++  }
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
 +
 +  threadgroup float* red = (threadgroup float*)&sm_w[0][0];
@@ -1133,10 +1135,8 @@ index 5a8ff01792..734154da4c 100644
 +  flush16(acc1_0, acc3_0, 0u, 16u);
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
 +  flush16(acc1_1, acc3_1, 16u, nr1);
- }
- 
--// 128-thread (4-SG) double-buffered BK=64 NAX (8x32x64 for count<=8, 16x32x64 for count>8: 1 weight pass).
--[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_up_nax(
++}
++
 +// 256-thread (8-SG KS=8) NAX up+gate+SwiGLU+actq (MT=8 if nr<=8, MT=16 <=16, 1-pass r32 >16; 24 KiB TGSM).
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_nax(
      device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
@@ -1166,6 +1166,327 @@ index 5a8ff01792..734154da4c 100644
 +    if (nr <= 8u) xdec_up_nax_body<8>(X, table[e], pairs, rweights, act, sm_x, sm_w, a, first + r0, nr, n0, tid, sg, lane);
 +    else if (nr <= 16u) xdec_up_nax_body<16>(X, table[e], pairs, rweights, act, sm_x, sm_w, a, first + r0, nr, n0, tid, sg, lane);
 +    else xdec_up_nax_body_r32(X, table[e], pairs, rweights, act, sm_x, sm_w, a, first + r0, nr, n0, tid, sg, lane);
++    if (r0 + 32u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++}
++
++// GPU-indirect bucket-4 X gather: copies X[pairs[first+r]/topk] -> XG[first+r] for count>=5 experts (reuses s.eout).
++[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_gather_x(
++    device const uint4* X [[buffer(0)]], device const uint* slots [[buffer(1)]],
++    device const uint* nslots [[buffer(2)]], device const uint* pairs [[buffer(3)]],
++    device uint4* XG [[buffer(4)]], constant XdecArgs& a [[buffer(5)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && count < 5u)) return;
++  const uint k8 = a.K >> 3u;
++  for (uint r = tg.x; r < count; r += grid.x) {
++    const uint src_row = pairs[first + r] / a.topk;
++    device const uint4* src = X + ulong(src_row) * k8;
++    device uint4* dst = XG + ulong(first + r) * k8;
++    for (uint i = tid; i < k8; i += 256u) dst[i] = src[i];
++  }
++}
++
++// Direct-tX KS=8 up+gate+SwiGLU+actq (16 KiB TGSM -> 2 TGs/core, zero sm_x, 0-ULP identical to xdec_up_nax).
++template <int MT>
++inline void xdec_up_nax_direct_body(device const bfloat* XG, XdecExpertPtrs w, device const uint* pairs,
++                                    device const float* rweights, device bfloat* act,
++                                    threadgroup bfloat (&wt)[8][32 * 32], constant XdecArgs& a,
++                                    uint first, uint nr, uint n0, uint sg, uint lane) {
++  using namespace mpp::tensor_ops;
++  const uint G = a.K / 32u, rowb = a.K / 2u;
++  const device uchar* w1p = w.w1p + ulong(n0 + lane) * rowb;
++  const device uchar* w1s = w.w1s + ulong(n0 + lane) * G;
++  const device uchar* w3p = w.w3p + ulong(n0 + lane) * rowb;
++  const device uchar* w3s = w.w3s + ulong(n0 + lane) * G;
++  threadgroup bfloat* wdst = wt[sg] + lane * 32u;
++
++  constexpr auto d_mul = matmul2d_descriptor(MT, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++  constexpr auto d_mac =
++      matmul2d_descriptor(MT, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<d_mul, execution_simdgroup> op_mul;
++  matmul2d<d_mac, execution_simdgroup> op_mac;
++  const bool full_tile = (nr == uint(MT)) || (first + uint(MT) <= a.rows_max * a.topk);
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW(wt[sg], dextents<int32_t, 2>(32, 32));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tX((device bfloat*)(XG + ulong(first) * a.K),
++                                                                dextents<int32_t, 2>(int(a.K), int(full_tile ? uint(MT) : nr)));
++  auto acc1 = op_mac.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
++  auto acc3 = op_mac.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
++
++  if (sg < G) {
++    uint4 q1 = *(const device uint4*)(w1p + sg * 16u), q3 = *(const device uint4*)(w3p + sg * 16u);
++    uchar s1 = w1s[sg], s3 = w3s[sg];
++    for (uint g = sg; g < G; g += 8u) {
++      const uint gn = g + 8u;
++      xdec_stage32(wdst, q1, s1);
++      if (gn < G) { q1 = *(const device uint4*)(w1p + gn * 16u); s1 = w1s[gn]; }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++      if (full_tile) {
++        auto xg = tX.slice<32, MT>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(xg, tW, acc1); else op_mac.run(xg, tW, acc1);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        xdec_stage32(wdst, q3, s3);
++        if (gn < G) { q3 = *(const device uint4*)(w3p + gn * 16u); s3 = w3s[gn]; }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        if (g == sg) op_mul.run(xg, tW, acc3); else op_mac.run(xg, tW, acc3);
++      } else {
++        auto xg = tX.slice<32, dynamic_extent>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(xg, tW, acc1); else op_mac.run(xg, tW, acc1);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        xdec_stage32(wdst, q3, s3);
++        if (gn < G) { q3 = *(const device uint4*)(w3p + gn * 16u); s3 = w3s[gn]; }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        if (g == sg) op_mul.run(xg, tW, acc3); else op_mac.run(xg, tW, acc3);
++      }
++      if (gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  auto emitRow = [&](uint lr, float v1, float v3) {
++    const float sw = xdec_swiglu(v1, v3, a.limit, rweights[pairs[first + lr]]);
++    const bool bad = simd_any(!isfinite(sw));
++    const float amax = simd_max(fabs(sw));
++    const int e = xdec_exp(amax);
++    const float qv = bad ? NAN : xdec_e4m3_val(xdec_e4m3_code(min(fabs(sw) * xdec_pow2(-e), 448.0f), signbit(sw))) * xdec_pow2(e);
++    act[ulong(first + lr) * a.N + n0 + lane] = bfloat(qv);
++  };
++  if constexpr (MT == 8) {
++    threadgroup float* red1 = (threadgroup float*)&wt[0][0];
++    threadgroup float* red3 = red1 + 8u * 8u * 32u;
++    if (sg < G) {
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) {
++        if (!acc1.is_valid_element(i)) continue;
++        auto idx = acc1.get_multidimensional_index(i);
++        const uint r = uint(idx[1]);
++        if (r < nr) red1[(sg * 8u + r) * 32u + uint(idx[0])] = acc1[i];
++      }
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc3.get_capacity(); ++i) {
++        if (!acc3.is_valid_element(i)) continue;
++        auto idx = acc3.get_multidimensional_index(i);
++        const uint r = uint(idx[1]);
++        if (r < nr) red3[(sg * 8u + r) * 32u + uint(idx[0])] = acc3[i];
++      }
++    } else {
++      for (uint o = lane; o < nr * 32u; o += 32u) {
++        red1[sg * 8u * 32u + o] = 0.0f;
++        red3[sg * 8u * 32u + o] = 0.0f;
++      }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg < nr) {
++      const float v1 = ((red1[(0u * 8u + sg) * 32u + lane] + red1[(1u * 8u + sg) * 32u + lane]) +
++                        (red1[(2u * 8u + sg) * 32u + lane] + red1[(3u * 8u + sg) * 32u + lane])) +
++                       ((red1[(4u * 8u + sg) * 32u + lane] + red1[(5u * 8u + sg) * 32u + lane]) +
++                        (red1[(6u * 8u + sg) * 32u + lane] + red1[(7u * 8u + sg) * 32u + lane]));
++      const float v3 = ((red3[(0u * 8u + sg) * 32u + lane] + red3[(1u * 8u + sg) * 32u + lane]) +
++                        (red3[(2u * 8u + sg) * 32u + lane] + red3[(3u * 8u + sg) * 32u + lane])) +
++                       ((red3[(4u * 8u + sg) * 32u + lane] + red3[(5u * 8u + sg) * 32u + lane]) +
++                        (red3[(6u * 8u + sg) * 32u + lane] + red3[(7u * 8u + sg) * 32u + lane]));
++      emitRow(sg, v1, v3);
++    }
++  } else {
++    threadgroup float* red = (threadgroup float*)&wt[0][0];
++    if (sg < G) {
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) {
++        if (!acc1.is_valid_element(i)) continue;
++        auto idx = acc1.get_multidimensional_index(i);
++        const uint r = uint(idx[1]);
++        if (r < nr) red[(sg * uint(MT) + r) * 32u + uint(idx[0])] = acc1[i];
++      }
++    } else {
++      for (uint o = lane; o < nr * 32u; o += 32u) red[sg * uint(MT) * 32u + o] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float v1_0 = (sg < nr)
++        ? (((red[(0u * uint(MT) + sg) * 32u + lane] + red[(1u * uint(MT) + sg) * 32u + lane]) +
++            (red[(2u * uint(MT) + sg) * 32u + lane] + red[(3u * uint(MT) + sg) * 32u + lane])) +
++           ((red[(4u * uint(MT) + sg) * 32u + lane] + red[(5u * uint(MT) + sg) * 32u + lane]) +
++            (red[(6u * uint(MT) + sg) * 32u + lane] + red[(7u * uint(MT) + sg) * 32u + lane])))
++        : 0.0f;
++    const float v1_1 = (sg + 8u < nr)
++        ? (((red[(0u * uint(MT) + sg + 8u) * 32u + lane] + red[(1u * uint(MT) + sg + 8u) * 32u + lane]) +
++            (red[(2u * uint(MT) + sg + 8u) * 32u + lane] + red[(3u * uint(MT) + sg + 8u) * 32u + lane])) +
++           ((red[(4u * uint(MT) + sg + 8u) * 32u + lane] + red[(5u * uint(MT) + sg + 8u) * 32u + lane]) +
++            (red[(6u * uint(MT) + sg + 8u) * 32u + lane] + red[(7u * uint(MT) + sg + 8u) * 32u + lane])))
++        : 0.0f;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg < G) {
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc3.get_capacity(); ++i) {
++        if (!acc3.is_valid_element(i)) continue;
++        auto idx = acc3.get_multidimensional_index(i);
++        const uint r = uint(idx[1]);
++        if (r < nr) red[(sg * uint(MT) + r) * 32u + uint(idx[0])] = acc3[i];
++      }
++    } else {
++      for (uint o = lane; o < nr * 32u; o += 32u) red[sg * uint(MT) * 32u + o] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg < nr) {
++      const float v3_0 = ((red[(0u * uint(MT) + sg) * 32u + lane] + red[(1u * uint(MT) + sg) * 32u + lane]) +
++                          (red[(2u * uint(MT) + sg) * 32u + lane] + red[(3u * uint(MT) + sg) * 32u + lane])) +
++                         ((red[(4u * uint(MT) + sg) * 32u + lane] + red[(5u * uint(MT) + sg) * 32u + lane]) +
++                          (red[(6u * uint(MT) + sg) * 32u + lane] + red[(7u * uint(MT) + sg) * 32u + lane]));
++      emitRow(sg, v1_0, v3_0);
++    }
++    if (sg + 8u < nr) {
++      const float v3_1 = ((red[(0u * uint(MT) + sg + 8u) * 32u + lane] + red[(1u * uint(MT) + sg + 8u) * 32u + lane]) +
++                          (red[(2u * uint(MT) + sg + 8u) * 32u + lane] + red[(3u * uint(MT) + sg + 8u) * 32u + lane])) +
++                         ((red[(4u * uint(MT) + sg + 8u) * 32u + lane] + red[(5u * uint(MT) + sg + 8u) * 32u + lane]) +
++                          (red[(6u * uint(MT) + sg + 8u) * 32u + lane] + red[(7u * uint(MT) + sg + 8u) * 32u + lane]));
++      emitRow(sg + 8u, v1_1, v3_1);
++    }
++  }
++}
++
++inline void xdec_up_nax_direct_r32_body(device const bfloat* XG, XdecExpertPtrs w, device const uint* pairs,
++                                        device const float* rweights, device bfloat* act,
++                                        threadgroup bfloat (&wt)[8][32 * 32], constant XdecArgs& a,
++                                        uint first, uint nr, uint n0, uint sg, uint lane) {
++  using namespace mpp::tensor_ops;
++  const uint G = a.K / 32u, rowb = a.K / 2u;
++  const device uchar* w1p = w.w1p + ulong(n0 + lane) * rowb;
++  const device uchar* w1s = w.w1s + ulong(n0 + lane) * G;
++  const device uchar* w3p = w.w3p + ulong(n0 + lane) * rowb;
++  const device uchar* w3s = w.w3s + ulong(n0 + lane) * G;
++  threadgroup bfloat* wdst = wt[sg] + lane * 32u;
++
++  constexpr auto d_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++  constexpr auto d_mac =
++      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<d_mul, execution_simdgroup> op_mul;
++  matmul2d<d_mac, execution_simdgroup> op_mac;
++  const uint nr1 = nr - 16u;
++  const bool full1 = (nr1 == 16u) || (first + 32u <= a.rows_max * a.topk);
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW(wt[sg], dextents<int32_t, 2>(32, 32));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tX0((device bfloat*)(XG + ulong(first) * a.K),
++                                                                 dextents<int32_t, 2>(int(a.K), 16));
++  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tX1((device bfloat*)(XG + ulong(first + 16u) * a.K),
++                                                                 dextents<int32_t, 2>(int(a.K), int(full1 ? 16u : nr1)));
++  auto a1_0 = op_mac.template get_destination_cooperative_tensor<decltype(tX0), decltype(tW), float>();
++  auto a1_1 = op_mac.template get_destination_cooperative_tensor<decltype(tX1), decltype(tW), float>();
++  auto a3_0 = op_mac.template get_destination_cooperative_tensor<decltype(tX0), decltype(tW), float>();
++  auto a3_1 = op_mac.template get_destination_cooperative_tensor<decltype(tX1), decltype(tW), float>();
++
++  if (sg < G) {
++    uint4 q1 = *(const device uint4*)(w1p + sg * 16u), q3 = *(const device uint4*)(w3p + sg * 16u);
++    uchar s1 = w1s[sg], s3 = w3s[sg];
++    for (uint g = sg; g < G; g += 8u) {
++      const uint gn = g + 8u;
++      xdec_stage32(wdst, q1, s1);
++      if (gn < G) { q1 = *(const device uint4*)(w1p + gn * 16u); s1 = w1s[gn]; }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++      auto x0 = tX0.slice<32, 16>(int(g * 32u), 0);
++      if (g == sg) op_mul.run(x0, tW, a1_0); else op_mac.run(x0, tW, a1_0);
++      if (full1) {
++        auto x1 = tX1.slice<32, 16>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(x1, tW, a1_1); else op_mac.run(x1, tW, a1_1);
++      } else {
++        auto x1 = tX1.slice<32, dynamic_extent>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(x1, tW, a1_1); else op_mac.run(x1, tW, a1_1);
++      }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++      xdec_stage32(wdst, q3, s3);
++      if (gn < G) { q3 = *(const device uint4*)(w3p + gn * 16u); s3 = w3s[gn]; }
++      simdgroup_barrier(mem_flags::mem_threadgroup);
++      if (g == sg) op_mul.run(x0, tW, a3_0); else op_mac.run(x0, tW, a3_0);
++      if (full1) {
++        auto x1 = tX1.slice<32, 16>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(x1, tW, a3_1); else op_mac.run(x1, tW, a3_1);
++      } else {
++        auto x1 = tX1.slice<32, dynamic_extent>(int(g * 32u), 0);
++        if (g == sg) op_mul.run(x1, tW, a3_1); else op_mac.run(x1, tW, a3_1);
++      }
++      if (gn < G) simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  threadgroup float* red = (threadgroup float*)&wt[0][0];
++  auto flush16 = [&](thread auto& a1, thread auto& a3, uint r_off, uint cnt) {
++    if (sg < G) {
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < a1.get_capacity(); ++i) {
++        if (!a1.is_valid_element(i)) continue;
++        auto idx = a1.get_multidimensional_index(i);
++        if (uint(idx[1]) < cnt) red[(sg * 16u + uint(idx[1])) * 32u + uint(idx[0])] = a1[i];
++      }
++    } else {
++      for (uint o = lane; o < cnt * 32u; o += 32u) red[sg * 16u * 32u + o] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float v1_0 = (sg < cnt)
++        ? (((red[(0u * 16u + sg) * 32u + lane] + red[(1u * 16u + sg) * 32u + lane]) +
++            (red[(2u * 16u + sg) * 32u + lane] + red[(3u * 16u + sg) * 32u + lane])) +
++           ((red[(4u * 16u + sg) * 32u + lane] + red[(5u * 16u + sg) * 32u + lane]) +
++            (red[(6u * 16u + sg) * 32u + lane] + red[(7u * 16u + sg) * 32u + lane])))
++        : 0.0f;
++    const float v1_1 = (sg + 8u < cnt)
++        ? (((red[(0u * 16u + sg + 8u) * 32u + lane] + red[(1u * 16u + sg + 8u) * 32u + lane]) +
++            (red[(2u * 16u + sg + 8u) * 32u + lane] + red[(3u * 16u + sg + 8u) * 32u + lane])) +
++           ((red[(4u * 16u + sg + 8u) * 32u + lane] + red[(5u * 16u + sg + 8u) * 32u + lane]) +
++            (red[(6u * 16u + sg + 8u) * 32u + lane] + red[(7u * 16u + sg + 8u) * 32u + lane])))
++        : 0.0f;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg < G) {
++      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < a3.get_capacity(); ++i) {
++        if (!a3.is_valid_element(i)) continue;
++        auto idx = a3.get_multidimensional_index(i);
++        if (uint(idx[1]) < cnt) red[(sg * 16u + uint(idx[1])) * 32u + uint(idx[0])] = a3[i];
++      }
++    } else {
++      for (uint o = lane; o < cnt * 32u; o += 32u) red[sg * 16u * 32u + o] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    auto emitRow = [&](uint lr, float v1, float v3) {
++      const float sw = xdec_swiglu(v1, v3, a.limit, rweights[pairs[first + r_off + lr]]);
++      const bool bad = simd_any(!isfinite(sw));
++      const float amax = simd_max(fabs(sw));
++      const int e = xdec_exp(amax);
++      const float qv = bad ? NAN : xdec_e4m3_val(xdec_e4m3_code(min(fabs(sw) * xdec_pow2(-e), 448.0f), signbit(sw))) * xdec_pow2(e);
++      act[ulong(first + r_off + lr) * a.N + n0 + lane] = bfloat(qv);
++    };
++    if (sg < cnt) {
++      const float v3_0 = ((red[(0u * 16u + sg) * 32u + lane] + red[(1u * 16u + sg) * 32u + lane]) +
++                          (red[(2u * 16u + sg) * 32u + lane] + red[(3u * 16u + sg) * 32u + lane])) +
++                         ((red[(4u * 16u + sg) * 32u + lane] + red[(5u * 16u + sg) * 32u + lane]) +
++                          (red[(6u * 16u + sg) * 32u + lane] + red[(7u * 16u + sg) * 32u + lane]));
++      emitRow(sg, v1_0, v3_0);
++    }
++    if (sg + 8u < cnt) {
++      const float v3_1 = ((red[(0u * 16u + sg + 8u) * 32u + lane] + red[(1u * 16u + sg + 8u) * 32u + lane]) +
++                          (red[(2u * 16u + sg + 8u) * 32u + lane] + red[(3u * 16u + sg + 8u) * 32u + lane])) +
++                         ((red[(4u * 16u + sg + 8u) * 32u + lane] + red[(5u * 16u + sg + 8u) * 32u + lane]) +
++                          (red[(6u * 16u + sg + 8u) * 32u + lane] + red[(7u * 16u + sg + 8u) * 32u + lane]));
++      emitRow(sg + 8u, v1_1, v3_1);
++    }
++  };
++  flush16(a1_0, a3_0, 0u, 16u);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  flush16(a1_1, a3_1, 16u, nr1);
++}
++
++[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_nax_direct(
++    device const bfloat* XG [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
++    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
++    device const uint* pairs [[buffer(4)]], device const float* rweights [[buffer(5)]],
++    device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
++    uint2 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint e = slots[3u * sidx], first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && count < 5u)) return;
++  const uint n0 = tg.x * 32u;
++  if (n0 >= a.N) return;
++  alignas(16) threadgroup bfloat wt[8][32 * 32];
++  for (uint r0 = 0u; r0 < count; r0 += 32u) {
++    const uint nr = min(32u, count - r0);
++    if (nr <= 8u) xdec_up_nax_direct_body<8>(XG, table[e], pairs, rweights, act, wt, a, first + r0, nr, n0, sg, lane);
++    else if (nr <= 16u) xdec_up_nax_direct_body<16>(XG, table[e], pairs, rweights, act, wt, a, first + r0, nr, n0, sg, lane);
++    else xdec_up_nax_direct_r32_body(XG, table[e], pairs, rweights, act, wt, a, first + r0, nr, n0, sg, lane);
 +    if (r0 + 32u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
 +  }
  }
@@ -1405,7 +1726,8 @@ index 5a8ff01792..734154da4c 100644
 -      if (row < nr) out[ulong(first + r0 + row) * a.N + n0 + col] = bfloat(acc[i]);
 +      const uint r = uint(idx[1]);
 +      if (r < nr) red[(sg * uint(MT) + r) * 32u + uint(idx[0])] = acc[i];
-+    }
+     }
+-    if (r0 + uint(MT) < count) threadgroup_barrier(mem_flags::mem_threadgroup);
 +  } else {
 +    for (uint o = lane; o < nr * 32u; o += 32u) red[sg * uint(MT) * 32u + o] = 0.0f;
 +  }
@@ -1417,9 +1739,11 @@ index 5a8ff01792..734154da4c 100644
 +                    ((red[(4u * uint(MT) + lr) * 32u + c] + red[(5u * uint(MT) + lr) * 32u + c]) +
 +                     (red[(6u * uint(MT) + lr) * 32u + c] + red[(7u * uint(MT) + lr) * 32u + c]));
 +    out[ulong(first + lr) * a.N + n0 + c] = bfloat(v);
-+  }
-+}
-+
+   }
+ }
+ 
+-// 128-thread (4-SG) direct-device act, double-buffered BK=64 NAX (8x32x64 if count<=8, else 16x32x64; 8 KiB).
+-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_down_nax(
 +// 1-weight-pass 32-row KS=8 down NAX (two MT=16 accumulators sharing wt[8][32*32], 16 KiB TGSM -> 2 TGs/core).
 +inline void xdec_dn_nax_body_r32(device const bfloat* act, XdecExpertPtrs w, device bfloat* out,
 +                                 threadgroup bfloat (&wt)[8][32 * 32], constant XdecArgs& a,
@@ -1489,11 +1813,10 @@ index 5a8ff01792..734154da4c 100644
 +      if (!acc0.is_valid_element(i)) continue;
 +      auto idx = acc0.get_multidimensional_index(i);
 +      red[(sg * 16u + uint(idx[1])) * 32u + uint(idx[0])] = acc0[i];
-     }
--    if (r0 + uint(MT) < count) threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
 +  } else {
 +    for (uint o = lane; o < 16u * 32u; o += 32u) red[sg * 16u * 32u + o] = 0.0f;
-   }
++  }
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
 +  flush(0u, 16u);
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1509,10 +1832,8 @@ index 5a8ff01792..734154da4c 100644
 +  }
 +  threadgroup_barrier(mem_flags::mem_threadgroup);
 +  flush(16u, nr1);
- }
- 
--// 128-thread (4-SG) direct-device act, double-buffered BK=64 NAX (8x32x64 if count<=8, else 16x32x64; 8 KiB).
--[[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_down_nax(
++}
++
 +// 256-thread (8-SG KS=8) direct-device act NAX down projection (MT=8 if nr<=8, MT=16 <=16, 1-pass r32 >16; 16 KiB).
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_down_nax(
      device const bfloat* act [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
@@ -6218,7 +6539,7 @@ index 173a26dc71..bfc35c4f3a 100644
      try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, moe, "pipelines.xdec.encodeUp("));
      try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, moe, "ex.upCoded("));
 diff --git a/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig b/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
-index 6daafa9ef9..d61c59aba3 100644
+index 6daafa9ef9..37b8890fb1 100644
 --- a/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
 +++ b/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
 @@ -1,4 +1,4 @@
@@ -6227,7 +6548,7 @@ index 6daafa9ef9..d61c59aba3 100644
  const std = @import("std");
  const mtl = @import("metal");
  const sources = @import("kernel_sources");
-@@ -8,18 +8,22 @@ pub const Ref = ex.Ref;
+@@ -8,18 +8,24 @@ pub const Ref = ex.Ref;
  pub const Route = ex.Route;
  pub const Call = ex.Call;
  pub const gemv_threads: u32 = 256;
@@ -6250,11 +6571,13 @@ index 6daafa9ef9..d61c59aba3 100644
 +    up_tiers: [4]mtl.Pipeline,
      up_nax: mtl.Pipeline,
 -    down: mtl.Pipeline,
++    gather_x: mtl.Pipeline,
++    up_nax_direct: mtl.Pipeline,
 +    down_tiers: [4]mtl.Pipeline,
      down_nax: mtl.Pipeline,
  
      pub fn load(device: mtl.Device) !?Pipelines {
-@@ -28,22 +32,38 @@ pub const Pipelines = struct {
+@@ -28,22 +34,44 @@ pub const Pipelines = struct {
      }
  
      pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
@@ -6279,6 +6602,10 @@ index 6daafa9ef9..d61c59aba3 100644
          errdefer up_n.deinit();
 -        const dn_p = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_down", false);
 -        errdefer dn_p.deinit();
++        const gx = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_gather_x", false);
++        errdefer gx.deinit();
++        const up_nd = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_up_nax_direct", false);
++        errdefer up_nd.deinit();
 +        const dn1 = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_down_r1", false);
 +        errdefer dn1.deinit();
 +        const dn2 = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_down_r2", false);
@@ -6289,7 +6616,7 @@ index 6daafa9ef9..d61c59aba3 100644
 +        errdefer dn6.deinit();
          const dn_n = try mtl.Pipeline.init(device, lib, "tf_dsv41_xdec_down_nax", false);
 -        return .{ .up = up_p, .up_nax = up_n, .down = dn_p, .down_nax = dn_n };
-+        return .{ .up_tiers = .{ up1, up2, up4, up6 }, .up_nax = up_n, .down_tiers = .{ dn1, dn2, dn4, dn6 }, .down_nax = dn_n };
++        return .{ .up_tiers = .{ up1, up2, up4, up6 }, .up_nax = up_n, .gather_x = gx, .up_nax_direct = up_nd, .down_tiers = .{ dn1, dn2, dn4, dn6 }, .down_nax = dn_n };
      }
  
      pub fn deinit(p: *Pipelines) void {
@@ -6297,11 +6624,13 @@ index 6daafa9ef9..d61c59aba3 100644
 +        for (p.up_tiers) |x| x.deinit();
          p.up_nax.deinit();
 -        p.down.deinit();
++        p.gather_x.deinit();
++        p.up_nax_direct.deinit();
 +        for (p.down_tiers) |x| x.deinit();
          p.down_nax.deinit();
      }
  };
-@@ -60,7 +80,7 @@ pub fn encodeUp(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: R
+@@ -60,7 +88,7 @@ pub fn encodeUp(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: R
      std.debug.assert(eligible(c));
      const max_slots = @min(c.rows * c.topk, c.experts);
      const args = XdecArgs{ .K = c.k, .N = c.n, .topk = c.topk, .rows_max = c.rows, .limit = limit };
@@ -6310,7 +6639,7 @@ index 6daafa9ef9..d61c59aba3 100644
      e.setBuffer(x_hq2.buf, x_hq2.off, 0);
      e.setBuffer(table.buf, table.off, 1);
      e.setBuffer(r.slots.buf, r.slots.off, 2);
-@@ -70,7 +90,7 @@ pub fn encodeUp(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: R
+@@ -70,7 +98,7 @@ pub fn encodeUp(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: R
      e.setBuffer(act.buf, act.off, 6);
      e.setValue(args, 7);
      e.dispatchGroups(mtl.Size.of(c.n / 32, max_slots, 1), mtl.Size.of(gemv_threads, 1, 1));
@@ -6319,7 +6648,7 @@ index 6daafa9ef9..d61c59aba3 100644
          e.setPipeline(p.up_nax);
          e.dispatchGroups(mtl.Size.of(c.n / 32, max_slots, 1), mtl.Size.of(nax_threads, 1, 1));
      }
-@@ -80,7 +100,7 @@ pub fn encodeDown(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: R
+@@ -80,7 +108,7 @@ pub fn encodeDown(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: R
      std.debug.assert(eligible(c));
      const max_slots = @min(c.rows * c.topk, c.experts);
      const args = XdecArgs{ .K = c.n, .N = c.k, .topk = c.topk, .rows_max = c.rows, .limit = 0 };
@@ -6328,7 +6657,7 @@ index 6daafa9ef9..d61c59aba3 100644
      e.setBuffer(act.buf, act.off, 0);
      e.setBuffer(table.buf, table.off, 1);
      e.setBuffer(r.slots.buf, r.slots.off, 2);
-@@ -88,12 +108,78 @@ pub fn encodeDown(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: R
+@@ -88,12 +116,128 @@ pub fn encodeDown(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: R
      e.setBuffer(out.buf, out.off, 4);
      e.setValue(args, 5);
      e.dispatchGroups(mtl.Size.of(c.k / 32, max_slots, 1), mtl.Size.of(gemv_threads, 1, 1));
@@ -6339,6 +6668,56 @@ index 6daafa9ef9..d61c59aba3 100644
      }
  }
  
++/// Indirect bucket-4 X gather into contiguous `xg` (reuses `s.eout` before `xdec_down`).
++pub fn encodeGatherXIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, r: Route, xg: Ref, c: Call) void {
++    std.debug.assert(eligible(c));
++    if (c.rows < 5) return;
++    const args = XdecArgs{ .K = c.k, .N = c.n, .topk = c.topk, .rows_max = c.rows, .limit = 0, .slot_bucket = 4 };
++    e.setPipeline(p.gather_x);
++    e.setBuffer(x_hq2.buf, x_hq2.off, 0);
++    e.setBuffer(r.slots.buf, r.slots.off, 1);
++    e.setBuffer(r.nslots.buf, r.nslots.off, 2);
++    e.setBuffer(r.pairs.buf, r.pairs.off, 3);
++    e.setBuffer(xg.buf, xg.off, 4);
++    e.setValue(args, 5);
++    e.dispatchIndirect(r.nslots.buf, r.nslots.off + 80, mtl.Size.of(nax_threads, 1, 1));
++}
++
++/// Indirect 4-bucket up using pre-gathered `xg` for bucket-4 (`>=5`) direct-tX 16 KiB KS=8 NAX.
++pub fn encodeUpIndirectDirect(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, xg: Ref, table: Ref, r: Route, act: Ref, c: Call, limit: f32) void {
++    std.debug.assert(eligible(c));
++    e.setBuffer(x_hq2.buf, x_hq2.off, 0);
++    e.setBuffer(table.buf, table.off, 1);
++    e.setBuffer(r.slots.buf, r.slots.off, 2);
++    e.setBuffer(r.nslots.buf, r.nslots.off, 3);
++    e.setBuffer(r.pairs.buf, r.pairs.off, 4);
++    e.setBuffer(r.weights.buf, r.weights.off, 5);
++    e.setBuffer(act.buf, act.off, 6);
++    var args = XdecArgs{ .K = c.k, .N = c.n, .topk = c.topk, .rows_max = c.rows, .limit = limit, .slot_bucket = 1 };
++    e.setPipeline(p.up_tiers[0]);
++    e.setValue(args, 7);
++    e.dispatchIndirect(r.nslots.buf, r.nslots.off + 32, mtl.Size.of(gemv_threads, 1, 1));
++    if (c.rows >= 2) {
++        args.slot_bucket = 2;
++        e.setPipeline(p.up_tiers[1]);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 48, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 3) {
++        args.slot_bucket = 3;
++        e.setPipeline(p.up_tiers[2]);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 64, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 5) {
++        args.slot_bucket = 4;
++        e.setBuffer(xg.buf, xg.off, 0);
++        e.setPipeline(p.up_nax_direct);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 80, mtl.Size.of(nax_threads, 1, 1));
++    }
++}
++
 +/// Indirect 4-bucket up: count==1 -> r1 (2x unrolled), 2 -> r2 (dual), 3..4 -> r4 SIMT, >=5 -> KS=8 NAX.
 +pub fn encodeUpIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: Ref, r: Route, act: Ref, c: Call, limit: f32) void {
 +    std.debug.assert(eligible(c));
@@ -6933,7 +7312,7 @@ index 8281539275..820de5664e 100644
          var weights_bytes: u64 = 0;
          for (bufs.items) |b| weights_bytes += @as(u64, b.length());
 diff --git a/zig/src/families/deepseek_v41/metal/moe.zig b/zig/src/families/deepseek_v41/metal/moe.zig
-index dd813e3caf..733d8b3656 100644
+index dd813e3caf..afe4e6412c 100644
 --- a/zig/src/families/deepseek_v41/metal/moe.zig
 +++ b/zig/src/families/deepseek_v41/metal/moe.zig
 @@ -12,7 +12,7 @@ const f = pipelines.fused;
@@ -6962,7 +7341,7 @@ index dd813e3caf..733d8b3656 100644
          return encodeFused(x, e, w, separate, j, fin, next);
      }
      if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
-@@ -46,19 +47,35 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
+@@ -46,31 +47,63 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
      const gp = &x.p.glue;
      const R = x.rows;
      const call: ex.Call = .{ .rows = R, .k = c.hidden, .n = c.expert_width, .experts = sh.experts, .topk = sh.topk };
@@ -7000,8 +7379,14 @@ index dd813e3caf..733d8b3656 100644
 -        const use_xdec = x.p.xdec != null and pipelines.xdec.eligible(call);
          if (!use_xdec) ex.quant(&x.p.experts, e, cv(ex.Ref, s.hn2), cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), call);
          e.barrier();
++        const use_direct = use_xdec and xdec_ind and call.rows >= 17;
++        if (use_direct) {
++            pipelines.xdec.encodeGatherXIndirect(&x.p.xdec.?, e, cv(ex.Ref, s.hq2), route, cv(ex.Ref, s.eout), call);
++            e.barrier();
++        }
          // gate/up (the route weight inside) beside the shared SwiGLU and the hc mixes; then down beside the shared w2
-@@ -67,10 +84,17 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
+         if (fin) |m| f.mixFinish(&x.p.fused, e, m, R);
+         f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
          ex.use(e, w.backing());
          if (use_xdec) {
              const xd = &x.p.xdec.?;
@@ -7010,7 +7395,11 @@ index dd813e3caf..733d8b3656 100644
 -            try sharedDown(x, e, w, s.sactq);
 -            pipelines.xdec.encodeDown(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
 +            if (xdec_ind) {
-+                pipelines.xdec.encodeUpIndirect(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
++                if (use_direct) {
++                    pipelines.xdec.encodeUpIndirectDirect(xd, e, cv(ex.Ref, s.hq2), cv(ex.Ref, s.eout), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
++                } else {
++                    pipelines.xdec.encodeUpIndirect(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
++                }
 +                e.barrier();
 +                try sharedDown(x, e, w, s.sactq);
 +                pipelines.xdec.encodeDownIndirect(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
@@ -7087,7 +7476,7 @@ index 0000000000..7dc9e92adb
 +}
 diff --git a/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig b/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig
 new file mode 100644
-index 0000000000..8b3284309f
+index 0000000000..321d681f58
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/metal/mxfp4_nax_dec.zig
 @@ -0,0 +1,228 @@
@@ -7300,7 +7689,7 @@ index 0000000000..8b3284309f
 +    } else if (actq != null and c.out == .bf16 and ((c.rows >= 9 and c.rows <= 16) or (c.rows >= 33 and c.rows <= 56))) {
 +        e.setPipeline(p.h16_actq);
 +        e.dispatchGroups(mtl.Size.of((c.n + 31) / 32, b.n, (c.rows + 15) / 16), mtl.Size.of(256, 1, 1));
-+    } else if (actq == null and (c.rows > 8 or (c.k <= 4096 and ((c.n + 31) / 32) * b.n <= 160))) {
++    } else if (actq == null) {
 +        const mi: usize = if (c.rows <= 8) 0 else if (c.rows <= 16) 1 else if (c.rows <= 32) 2 else 3;
 +        const mt: u32 = if (c.rows <= 8) 8 else if (c.rows <= 16) 16 else if (c.rows <= 32) 32 else 64;
 +        e.setPipeline(p.nax16[mi][oi]);
@@ -9914,10 +10303,10 @@ index 00d62f3cb1..b53c20f002 100644
                  try n.walk(a, ft, &@field(v, fname), try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, fname }));
              },
 diff --git a/zig/tests/dsv41_metal/turbo_bytes_test.zig b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-index 0240cc601d..c25e7af209 100644
+index 0240cc601d..9277a93458 100644
 --- a/zig/tests/dsv41_metal/turbo_bytes_test.zig
 +++ b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-@@ -469,3 +469,287 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
+@@ -469,3 +469,293 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
      }
      try std.testing.expectEqual(@as(usize, 0), b.bad);
  }
@@ -10113,7 +10502,13 @@ index 0240cc601d..c25e7af209 100644
 +        pl.glue.gatePlanTurboInd(pt, s.e, .{ .logits = try b.raw(rows * 384 * 4), .bias = bias, .bias_vl = bias, .image = img, .picks = pk[1], .weights = wt[1] }, pl1, x, gw, sync, rows, k, 384, tk, 1.5, n / 32, k / 32);
 +        s.e.barrier();
 +        pl.xdec.encodeUp(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab384), rt0, cv(pl.experts.Ref, act[0]), cl, 7.0);
-+        pl.xdec.encodeUpIndirect(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, act[1]), cl, 7.0);
++        if (rows >= 5) {
++            pl.xdec.encodeGatherXIndirect(xd, s.e, cv(pl.experts.Ref, x), rt1, cv(pl.experts.Ref, dn[1]), cl);
++            s.e.barrier();
++            pl.xdec.encodeUpIndirectDirect(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, dn[1]), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, act[1]), cl, 7.0);
++        } else {
++            pl.xdec.encodeUpIndirect(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, act[1]), cl, 7.0);
++        }
 +        s.e.barrier();
 +        pl.xdec.encodeDown(xd, s.e, cv(pl.experts.Ref, act[0]), cv(pl.experts.Ref, tab384), rt0, cv(pl.experts.Ref, dn[0]), cl);
 +        pl.xdec.encodeDownIndirect(xd, s.e, cv(pl.experts.Ref, act[1]), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, dn[1]), cl);
