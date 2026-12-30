@@ -66,6 +66,8 @@ Automatically generates `.build/dsv41-assets/engram-token-map.bin` on first star
 ```bash
 python3 bench/verify_server.py
 python3 bench/bench_decode.py --out decode.jsonl
+python3 bench/bench_multistream.py --mode all      # 1/2/4-stream scaling + 14-check accuracy
+python3 bench/bench_multistream.py --mode scale8   # requires PARALLEL=8
 ```
 
 ---
