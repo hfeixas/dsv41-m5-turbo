@@ -321,7 +321,7 @@ index 25fc0432f1..53888404e1 100644
  }
  
 diff --git a/zig/kernels/metal/deepseek_v41/early_filtered.metal b/zig/kernels/metal/deepseek_v41/early_filtered.metal
-index a076db2d0b..c693dbc146 100644
+index a076db2d0b..531272dca2 100644
 --- a/zig/kernels/metal/deepseek_v41/early_filtered.metal
 +++ b/zig/kernels/metal/deepseek_v41/early_filtered.metal
 @@ -4,8 +4,8 @@ using namespace metal;
@@ -330,13 +330,36 @@ index a076db2d0b..c693dbc146 100644
  #define TF_NONE 0xffffffffu
 -#define TF_MAX_ROWS 16u
 -#define TF_SLOT_PLAN_INTS 68u
-+#define TF_MAX_ROWS 32u
-+#define TF_SLOT_PLAN_INTS 132u
++#define TF_MAX_ROWS 64u
++#define TF_SLOT_PLAN_INTS 260u
  #define TF_UCUT16 9007197577625600ul
  #define TF_UCUT8  9002221647691776ul
  
+@@ -465,9 +465,9 @@ struct TfEarlyRow {
+   if (simd == 0u && lane == 0u) picks[row] = bi;
+ }
+ 
+-// Per-slot accept descriptor for multi-slot behind-the-verify acceptance (24 bytes).
++// Per-slot accept descriptor for multi-slot behind-the-verify acceptance (32 bytes).
+ struct TfEarlySlot {
+-  uint r0, n, block, skew, pos_lo, pos_hi;
++  uint r0, ir0, n, block, skew, pad, pos_lo, pos_hi;
+ };
+ 
+ struct TfEarlyAcceptMultiArgs {
+@@ -488,8 +488,8 @@ struct TfEarlyAcceptMultiArgs {
+   if (s.skew != 0u && s.n > 1u && acc < 2u) acc = 1u - acc;
+   device const int* from = plans + ulong(j * TF_MAX_ROWS + acc) * TF_SLOT_PLAN_INTS;
+   if (tid < s.n) {
+-    plan[2u * TF_MAX_ROWS + s.r0 + tid] = from[tid];
+-    plan[3u * TF_MAX_ROWS + s.r0 + tid] = from[TF_MAX_ROWS + tid];
++    plan[2u * TF_MAX_ROWS + s.ir0 + tid] = from[tid];
++    plan[3u * TF_MAX_ROWS + s.ir0 + tid] = from[TF_MAX_ROWS + tid];
+   }
+   if (tid < s.block) {
+     plan[j * s.block + tid] = from[2u * TF_MAX_ROWS + tid];
 diff --git a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
-index 5a8ff01792..336636d2b9 100644
+index 5a8ff01792..a8ed444f32 100644
 --- a/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 +++ b/zig/kernels/metal/deepseek_v41/experts_mxfp4_dec.metal
 @@ -4,6 +4,9 @@ using namespace metal;
@@ -349,7 +372,24 @@ index 5a8ff01792..336636d2b9 100644
  
  struct XdecExpertPtrs {
    device const uchar* w1p;
-@@ -25,11 +28,32 @@ inline float2 xdec_fp4_pair(uint b) {
+@@ -17,19 +20,49 @@ struct XdecExpertPtrs {
+ struct XdecArgs {
+   uint K, N, topk, rows_max;
+   float limit;
++  uint slot_bucket;
+ };
+ 
++inline uint xdec_slot_idx(device const uint* nslots, uint slot_bucket, uint tgy) {
++  if (slot_bucket == 0u) return (tgy < nslots[0]) ? tgy : 0xFFFFFFFFu;
++  if (slot_bucket == 1u) return (tgy < nslots[1]) ? tgy : 0xFFFFFFFFu;
++  if (slot_bucket == 2u) return (tgy < nslots[2]) ? (nslots[1] + tgy) : 0xFFFFFFFFu;
++  if (slot_bucket == 3u) return (tgy < nslots[3]) ? (nslots[1] + nslots[2] + tgy) : 0xFFFFFFFFu;
++  return (tgy < nslots[4]) ? (nslots[1] + nslots[2] + nslots[3] + tgy) : 0xFFFFFFFFu;
++}
++
+ inline float2 xdec_fp4_pair(uint b) {
+   const uint mags = ((b & 0x77u) * 0x00200200u) & 0x0E000E00u;
+   const uint signs = ((b & 0x88u) * 0x01001000u) & 0x80008000u;
    return float2(as_type<half2>(mags | signs));
  }
  
@@ -384,7 +424,7 @@ index 5a8ff01792..336636d2b9 100644
  }
  
  inline void xdec_stage32(threadgroup bfloat* dst, uint4 raw, uchar scode) {
-@@ -98,7 +122,7 @@ inline float xdec_sum8(float v) {
+@@ -98,7 +131,7 @@ inline float xdec_sum8(float v) {
  }
  
  template <uint RP>
@@ -393,7 +433,7 @@ index 5a8ff01792..336636d2b9 100644
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) p[r] = 0.0f;
    _Pragma("clang loop unroll(full)") for (uint w = 0u; w < 4u; ++w) {
      const uint v = q[w];
-@@ -107,11 +131,11 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
+@@ -107,11 +140,11 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
      const float2 f2 = xdec_fp4_pair((v >> 16u) & 0xFFu);
      const float2 f3 = xdec_fp4_pair((v >> 24u) & 0xFFu);
      _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
@@ -410,7 +450,7 @@ index 5a8ff01792..336636d2b9 100644
        p[r] = fma(a0.x, f0.x, fma(a0.y, f0.y, p[r]));
        p[r] = fma(a1.x, f1.x, fma(a1.y, f1.y, p[r]));
        p[r] = fma(a2.x, f2.x, fma(a2.y, f2.y, p[r]));
-@@ -120,6 +144,37 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
+@@ -120,6 +153,37 @@ inline void xdec_dot32_multi(uint4 q, device const uint4* const thread (&xp)[RP]
    }
  }
  
@@ -448,7 +488,7 @@ index 5a8ff01792..336636d2b9 100644
  inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst, uint lane) {
    const float v = vals[lane];
    const bool bad = simd_any(!isfinite(v));
-@@ -129,30 +184,60 @@ inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst,
+@@ -129,30 +193,60 @@ inline void xdec_quant_row32(threadgroup const float* vals, device bfloat* dst,
    dst[lane] = bfloat(qv);
  }
  
@@ -523,7 +563,7 @@ index 5a8ff01792..336636d2b9 100644
      }
    }
    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < RP; ++r) {
-@@ -161,35 +246,91 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
+@@ -161,38 +255,95 @@ inline void xdec_up_multi(device const bfloat* X, XdecExpertPtrs w, device const
    }
    threadgroup_barrier(mem_flags::mem_threadgroup);
    if (sg < RP) xdec_quant_row32(sm_v + sg * 32u, act + ulong(first + sg) * a.N + n0, lane);
@@ -532,36 +572,22 @@ index 5a8ff01792..336636d2b9 100644
  
 -// Lean 256-thread (32 cols/TG, 512 B TGSM) gate+up+SwiGLU+act_quant (defers count>=5 when rows>16).
 -[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up(
--    device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
--    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
--    device const uint* pairs [[buffer(4)]], device const float* rweights [[buffer(5)]],
--    device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
--    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
--    uint lane [[thread_index_in_simdgroup]]) {
 +template <uint MAX_RP>
 +inline void xdec_up_dispatch(device const bfloat* X, device const XdecExpertPtrs* table,
 +                             device const uint* slots, device const uint* nslots,
 +                             device const uint* pairs, device const float* rweights,
 +                             device bfloat* act, constant XdecArgs& a,
 +                             uint2 tg, uint sg, uint lane, threadgroup float* sm_v) {
-   if (tg.y >= nslots[0]) return;
-   const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
--  if (count == 0u || (a.rows_max > 16u && count >= 5u)) return;
-+  if (count == 0u || (a.rows_max > 16u && count >= 7u)) return;
-   const uint n0 = tg.x * 32u;
-   if (n0 >= a.N) return;
-   const XdecExpertPtrs w = table[e];
-   const uint col = sg * 4u + (lane >> 3u), c = lane & 7u;
--
--  threadgroup float sm_v[128];
--  for (uint r0 = 0u; r0 < count; r0 += 4u) {
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint e = slots[3u * sidx], first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && a.rows_max > 16u && count >= 7u)) return;
++  const uint n0 = tg.x * 32u;
++  if (n0 >= a.N) return;
++  const XdecExpertPtrs w = table[e];
++  const uint col = sg * 4u + (lane >> 3u), c = lane & 7u;
 +  for (uint r0 = 0u; r0 < count; r0 += MAX_RP) {
-     const uint rem = count - r0;
--    if (rem == 1u) xdec_up_multi<1>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
--    else if (rem == 2u) xdec_up_multi<2>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
--    else if (rem == 3u) xdec_up_multi<3>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
--    else xdec_up_multi<4>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
--    if (r0 + 4u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
++    const uint rem = count - r0;
 +    if constexpr (MAX_RP == 1u) {
 +      xdec_up_multi<1, true>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
 +    } else if constexpr (MAX_RP == 2u) {
@@ -581,21 +607,28 @@ index 5a8ff01792..336636d2b9 100644
 +      else xdec_up_multi<6>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
 +    }
 +    if (r0 + MAX_RP < count) threadgroup_barrier(mem_flags::mem_threadgroup);
-   }
- }
- 
++  }
++}
++
 +// Lean 256-thread (32 cols/TG) gate+up+SwiGLU+act_quant with MAX_RP=1/2/6 register-lean specializations.
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_r1(
-+    device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
-+    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
-+    device const uint* pairs [[buffer(4)]], device const float* rweights [[buffer(5)]],
-+    device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
-+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-+    uint lane [[thread_index_in_simdgroup]]) {
+     device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
+     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
+     device const uint* pairs [[buffer(4)]], device const float* rweights [[buffer(5)]],
+     device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
+     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+     uint lane [[thread_index_in_simdgroup]]) {
+-  if (tg.y >= nslots[0]) return;
+-  const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
+-  if (count == 0u || (a.rows_max > 16u && count >= 5u)) return;
+-  const uint n0 = tg.x * 32u;
+-  if (n0 >= a.N) return;
+-  const XdecExpertPtrs w = table[e];
+-  const uint col = sg * 4u + (lane >> 3u), c = lane & 7u;
 +  threadgroup float sm_v[32];
 +  xdec_up_dispatch<1>(X, table, slots, nslots, pairs, rweights, act, a, tg, sg, lane, sm_v);
 +}
-+
+ 
 +[[kernel, max_total_threads_per_threadgroup(256)]] void tf_dsv41_xdec_up_r2(
 +    device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
 +    device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
@@ -614,7 +647,15 @@ index 5a8ff01792..336636d2b9 100644
 +    device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
 +    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
 +    uint lane [[thread_index_in_simdgroup]]) {
-+  threadgroup float sm_v[128];
+   threadgroup float sm_v[128];
+-  for (uint r0 = 0u; r0 < count; r0 += 4u) {
+-    const uint rem = count - r0;
+-    if (rem == 1u) xdec_up_multi<1>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
+-    else if (rem == 2u) xdec_up_multi<2>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
+-    else if (rem == 3u) xdec_up_multi<3>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
+-    else xdec_up_multi<4>(X, w, pairs, rweights, act, sm_v, a, first + r0, n0, col, c, sg, lane);
+-    if (r0 + 4u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+-  }
 +  xdec_up_dispatch<4>(X, table, slots, nslots, pairs, rweights, act, a, tg, sg, lane, sm_v);
 +}
 +
@@ -627,21 +668,157 @@ index 5a8ff01792..336636d2b9 100644
 +    uint lane [[thread_index_in_simdgroup]]) {
 +  threadgroup float sm_v[192];
 +  xdec_up_dispatch<6>(X, table, slots, nslots, pairs, rweights, act, a, tg, sg, lane, sm_v);
-+}
-+
+ }
+ 
  template <int MT>
  inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device const uint* pairs,
-                              device const float* rweights, device bfloat* act, threadgroup bfloat (&sm_x)[2][16 * 64],
-@@ -286,7 +427,7 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+-                             device const float* rweights, device bfloat* act, threadgroup bfloat (&sm_x)[2][16 * 64],
++                             device const float* rweights, device bfloat* act, threadgroup bfloat (&sm_x)[2][32 * 64],
+                              threadgroup bfloat (&sm_w1)[2][32 * 64], threadgroup bfloat (&sm_w3)[2][32 * 64],
+                              constant XdecArgs& a, uint first, uint count, uint n0, uint tid, uint sg, uint lane) {
+   using namespace mpp::tensor_ops;
+@@ -276,7 +427,117 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+   }
+ }
+ 
+-// 128-thread (4-SG) double-buffered BK=64 NAX (8x32x64 for count<=8, 16x32x64 for count>8: 1 weight pass).
++// 1-weight-pass 32-row up+gate NAX (two MT=16 halves sharing double-buffered sm_w1/sm_w3; 24 KiB TGSM -> same 1 TG/core).
++inline void xdec_up_nax_body_r32(device const bfloat* X, XdecExpertPtrs w, device const uint* pairs,
++                                 device const float* rweights, device bfloat* act,
++                                 threadgroup bfloat (&sm_x)[2][32 * 64],
++                                 threadgroup bfloat (&sm_w1)[2][32 * 64], threadgroup bfloat (&sm_w3)[2][32 * 64],
++                                 constant XdecArgs& a, uint first, uint count, uint n0, uint tid, uint sg, uint lane) {
++  using namespace mpp::tensor_ops;
++  const uint G = a.K / 32u, S = (G + 1u) / 2u, rowb = a.K / 2u;
++  const bool is_w1 = tid < 64u;
++  const uint wtid = tid & 63u, wcol = wtid >> 1u, wg = wtid & 1u, woff = wtid * 32u;
++  const device uchar* wp = is_w1 ? (w.w1p + ulong(n0 + wcol) * rowb) : (w.w3p + ulong(n0 + wcol) * rowb);
++  const device uchar* ws = is_w1 ? (w.w1s + ulong(n0 + wcol) * G) : (w.w3s + ulong(n0 + wcol) * G);
++
++  constexpr auto d_mul = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
++  constexpr auto d_mac =
++      matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++  matmul2d<d_mul, execution_simdgroups<4>> op_mul;
++  matmul2d<d_mac, execution_simdgroups<4>> op_mac;
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tXinit(sm_x[0], dextents<int32_t, 2>(64, 16));
++  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW0(sm_w1[0], dextents<int32_t, 2>(64, 32));
++
++  for (uint r0 = 0u; r0 < count; r0 += 32u) {
++    const uint nr = min(32u, count - r0);
++    if (nr <= 16u) {
++      xdec_up_nax_body<16>(X, w, pairs, rweights, act, sm_x, sm_w1, sm_w3, a, first + r0, nr, n0, tid, sg, lane);
++      return;
++    }
++    const uint nr1 = nr - 16u;
++    const uint x_r = tid >> 3u, x_q = tid & 7u;
++    const uint x_src0 = pairs[first + r0 + x_r] / a.topk;
++    const uint x_src1 = (x_r < nr1) ? (pairs[first + r0 + 16u + x_r] / a.topk) : 0u;
++
++    uint4 wnx = (wg < G) ? *(const device uint4*)(wp + wg * 16u) : uint4(0);
++    uchar snx = (wg < G) ? ws[wg] : 127u;
++    uint4 xnx0 = (x_q * 8u < a.K) ? *((const device uint4*)(X + ulong(x_src0) * a.K) + x_q) : uint4(0);
++    uint4 xnx1 = (x_r < nr1 && x_q * 8u < a.K) ? *((const device uint4*)(X + ulong(x_src1) * a.K) + x_q) : uint4(0);
++    if (wg < G) xdec_stage32((is_w1 ? sm_w1[0] : sm_w3[0]) + woff, wnx, snx);
++    else xdec_zero32((is_w1 ? sm_w1[0] : sm_w3[0]) + woff);
++    *((threadgroup uint4*)(sm_x[0] + x_r * 64u) + x_q) = xnx0;
++    *((threadgroup uint4*)(sm_x[0] + (16u + x_r) * 64u) + x_q) = xnx1;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    auto acc1_0 = op_mac.template get_destination_cooperative_tensor<decltype(tXinit), decltype(tW0), float>();
++    auto acc3_0 = op_mac.template get_destination_cooperative_tensor<decltype(tXinit), decltype(tW0), float>();
++    auto acc1_1 = op_mac.template get_destination_cooperative_tensor<decltype(tXinit), decltype(tW0), float>();
++    auto acc3_1 = op_mac.template get_destination_cooperative_tensor<decltype(tXinit), decltype(tW0), float>();
++
++    for (uint s = 0u; s < S; ++s) {
++      const uint cur = s & 1u, nxt = cur ^ 1u;
++      const bool more = (s + 1u) < S;
++      const uint gnext = (s + 1u) * 2u;
++      if (more) {
++        if (gnext + wg < G) {
++          wnx = *(const device uint4*)(wp + (gnext + wg) * 16u);
++          snx = ws[gnext + wg];
++        }
++        xnx0 = (gnext * 32u + x_q * 8u < a.K)
++                   ? *((const device uint4*)(X + ulong(x_src0) * a.K + gnext * 32u) + x_q)
++                   : uint4(0);
++        xnx1 = (x_r < nr1 && gnext * 32u + x_q * 8u < a.K)
++                   ? *((const device uint4*)(X + ulong(x_src1) * a.K + gnext * 32u) + x_q)
++                   : uint4(0);
++      }
++      tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tX0(sm_x[cur], dextents<int32_t, 2>(64, 16));
++      tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tX1(sm_x[cur] + 16u * 64u, dextents<int32_t, 2>(64, 16));
++      tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW1(sm_w1[cur], dextents<int32_t, 2>(64, 32));
++      tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tW3(sm_w3[cur], dextents<int32_t, 2>(64, 32));
++      if (s == 0u) {
++        op_mul.run(tX0, tW1, acc1_0);
++        op_mul.run(tX0, tW3, acc3_0);
++        op_mul.run(tX1, tW1, acc1_1);
++        op_mul.run(tX1, tW3, acc3_1);
++      } else {
++        op_mac.run(tX0, tW1, acc1_0);
++        op_mac.run(tX0, tW3, acc3_0);
++        op_mac.run(tX1, tW1, acc1_1);
++        op_mac.run(tX1, tW3, acc3_1);
++      }
++      if (more) {
++        if (gnext + wg < G) xdec_stage32((is_w1 ? sm_w1[nxt] : sm_w3[nxt]) + woff, wnx, snx);
++        else xdec_zero32((is_w1 ? sm_w1[nxt] : sm_w3[nxt]) + woff);
++        *((threadgroup uint4*)(sm_x[nxt] + x_r * 64u) + x_q) = xnx0;
++        *((threadgroup uint4*)(sm_x[nxt] + (16u + x_r) * 64u) + x_q) = xnx1;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++      }
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup float* sm_out = (threadgroup float*)sm_w1[0];
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1_0.get_capacity(); ++i) {
++      if (!acc1_0.is_valid_element(i)) continue;
++      auto idx = acc1_0.get_multidimensional_index(i);
++      const uint col = uint(idx[0]), row = uint(idx[1]);
++      sm_out[row * 32u + col] = xdec_swiglu(acc1_0[i], acc3_0[i], a.limit, rweights[pairs[first + r0 + row]]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint r = sg; r < 16u; r += 4u) xdec_quant_row32(sm_out + r * 32u, act + ulong(first + r0 + r) * a.N + n0, lane);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1_1.get_capacity(); ++i) {
++      if (!acc1_1.is_valid_element(i)) continue;
++      auto idx = acc1_1.get_multidimensional_index(i);
++      const uint col = uint(idx[0]), row = uint(idx[1]);
++      if (row < nr1) sm_out[row * 32u + col] = xdec_swiglu(acc1_1[i], acc3_1[i], a.limit, rweights[pairs[first + r0 + 16u + row]]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint r = sg; r < nr1; r += 4u) xdec_quant_row32(sm_out + r * 32u, act + ulong(first + r0 + 16u + r) * a.N + n0, lane);
++    if (r0 + 32u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
++  }
++}
++
++// 128-thread (4-SG) double-buffered BK=64 NAX (8x32x64 if count<=8, 16x32x64 <=16, 1-pass r32 >16; 24 KiB TGSM).
+ [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_up_nax(
+     device const bfloat* X [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
+     device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
+@@ -284,66 +545,135 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+     device bfloat* act [[buffer(6)]], constant XdecArgs& a [[buffer(7)]],
+     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-   if (tg.y >= nslots[0]) return;
-   const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
+-  if (tg.y >= nslots[0]) return;
+-  const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
 -  if (count < 5u) return;
-+  if (count < 7u) return;
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint e = slots[3u * sidx], first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && count < 7u)) return;
    const uint n0 = tg.x * 32u;
    if (n0 >= a.N) return;
-   alignas(16) threadgroup bfloat sm_x[2][16 * 64];
-@@ -299,51 +440,117 @@ inline void xdec_up_nax_body(device const bfloat* X, XdecExpertPtrs w, device co
+-  alignas(16) threadgroup bfloat sm_x[2][16 * 64];
++  alignas(16) threadgroup bfloat sm_x[2][32 * 64];
+   alignas(16) threadgroup bfloat sm_w1[2][32 * 64];
+   alignas(16) threadgroup bfloat sm_w3[2][32 * 64];
+   if (count <= 8u) xdec_up_nax_body<8>(X, table[e], pairs, rweights, act, sm_x, sm_w1, sm_w3, a, first, count, n0, tid, sg, lane);
+-  else xdec_up_nax_body<16>(X, table[e], pairs, rweights, act, sm_x, sm_w1, sm_w3, a, first, count, n0, tid, sg, lane);
++  else if (count <= 16u) xdec_up_nax_body<16>(X, table[e], pairs, rweights, act, sm_x, sm_w1, sm_w3, a, first, count, n0, tid, sg, lane);
++  else xdec_up_nax_body_r32(X, table[e], pairs, rweights, act, sm_x, sm_w1, sm_w3, a, first, count, n0, tid, sg, lane);
+ }
+ 
  template <uint RP>
  inline void xdec_down_multi(device const bfloat* act, XdecExpertPtrs w, device bfloat* out, constant XdecArgs& a,
                              uint first, uint n0, uint col, uint c) {
@@ -697,15 +874,18 @@ index 5a8ff01792..336636d2b9 100644
 -    device bfloat* out [[buffer(4)]], constant XdecArgs& a [[buffer(5)]],
 -    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
 -    uint lane [[thread_index_in_simdgroup]]) {
+-  if (tg.y >= nslots[0]) return;
+-  const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
+-  if (count == 0u || (a.rows_max > 16u && count >= 5u)) return;
 +template <uint MAX_RP>
 +inline void xdec_down_dispatch(device const bfloat* act, device const XdecExpertPtrs* table,
 +                               device const uint* slots, device const uint* nslots,
 +                               device bfloat* out, constant XdecArgs& a,
 +                               uint2 tg, uint sg, uint lane) {
-   if (tg.y >= nslots[0]) return;
-   const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
--  if (count == 0u || (a.rows_max > 16u && count >= 5u)) return;
-+  if (count == 0u || (a.rows_max > 16u && count >= 7u)) return;
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint e = slots[3u * sidx], first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && a.rows_max > 16u && count >= 7u)) return;
    const uint n0 = tg.x * 32u;
    if (n0 >= a.N) return;
    const XdecExpertPtrs w = table[e];
@@ -779,7 +959,7 @@ index 5a8ff01792..336636d2b9 100644
  template <int MT>
  inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device bfloat* out,
                               threadgroup bfloat (&sm_w)[2][32 * 64], constant XdecArgs& a,
-@@ -383,10 +590,16 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+@@ -383,10 +713,16 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
          wnx = *(const device uint4*)(wp + (gnext + wg) * 16u);
          snx = ws[gnext + wg];
        }
@@ -799,7 +979,7 @@ index 5a8ff01792..336636d2b9 100644
        if (more) {
          if (w_act) {
            if (gnext + wg < G) xdec_stage32(sm_w[nxt] + tid * 32u, wnx, snx);
-@@ -406,7 +619,91 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+@@ -406,19 +742,105 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
    }
  }
  
@@ -892,12 +1072,15 @@ index 5a8ff01792..336636d2b9 100644
  [[kernel, max_total_threads_per_threadgroup(128)]] void tf_dsv41_xdec_down_nax(
      device const bfloat* act [[buffer(0)]], device const XdecExpertPtrs* table [[buffer(1)]],
      device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
-@@ -414,11 +711,12 @@ inline void xdec_dn_nax_body(device const bfloat* act, XdecExpertPtrs w, device
+     device bfloat* out [[buffer(4)]], constant XdecArgs& a [[buffer(5)]],
      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-   if (tg.y >= nslots[0]) return;
-   const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
+-  if (tg.y >= nslots[0]) return;
+-  const uint e = slots[3u * tg.y], first = slots[3u * tg.y + 1u], count = slots[3u * tg.y + 2u];
 -  if (count < 5u) return;
-+  if (count < 7u) return;
++  const uint sidx = xdec_slot_idx(nslots, a.slot_bucket, tg.y);
++  if (sidx == 0xFFFFFFFFu) return;
++  const uint e = slots[3u * sidx], first = slots[3u * sidx + 1u], count = slots[3u * sidx + 2u];
++  if (count == 0u || (a.slot_bucket == 0u && count < 7u)) return;
    const uint n0 = tg.x * 32u;
    if (n0 >= a.N) return;
    alignas(16) threadgroup bfloat sm_w[2][32 * 64];
@@ -1606,10 +1789,10 @@ index 0000000000..85c0257f1c
 +#endif
 diff --git a/zig/kernels/metal/deepseek_v41/route_turbo.metal b/zig/kernels/metal/deepseek_v41/route_turbo.metal
 new file mode 100644
-index 0000000000..024b8aa141
+index 0000000000..8a2c635ded
 --- /dev/null
 +++ b/zig/kernels/metal/deepseek_v41/route_turbo.metal
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,565 @@
 +// DeepSeek V4.1 0-ULP 256-thread parallel-softplus router gate+plan kernel (appended to route.metal).
 +#if TF_DSV41_E <= 512
 +#ifndef TF_DSV41_TOPP_ON
@@ -1626,12 +1809,16 @@ index 0000000000..024b8aa141
 +    uint ids[64 * TF_DSV41_TOPK];
 +    atomic_uint count[TF_DSV41_E], cursor[TF_DSV41_E];
 +    uint start[TF_DSV41_E], part_n[8], part_s[8];
++    uint part_b0[8], part_b1[8], part_b2[8], part_b3[8];
++    ushort b_off[TF_DSV41_E];
 +};
 +
 +// Cooperative window-aware MoE top-p pruning:
-+// 1. Row 0 (guaranteed committed anchor row) gets min_k + 1 core experts; speculative rows get min_k core experts.
-+// 2. Zero-Byte Free-Rider Promotion: any tail pick whose expert is ALREADY loaded as a core expert by ANY row in this
-+//    verify window is kept for 0 extra DRAM bytes (never increases unique nslots).
++// 1. Row 0 (guaranteed committed anchor row) gets min_k + 1 core experts; other rows get min_k core experts.
++// 2. Multi-stream Coalesced Top-P (nrows >= 9): Pass 1 commits mandatory top-row_min_k core anchors; Pass 2 credits
++//    already-loaded top-4 Free-Rider experts toward TF_DSV41_TOPP BEFORE promoting cold rank-2/3 experts from DRAM.
++// 3. Zero-Byte Free-Rider Promotion: any remaining top-k pick already loaded by any row in this window is kept for
++//    0 extra DRAM bytes (never increases unique nslots).
 +inline void tf_dsv41_prune_window_turbo(int nrows, int topk, int stride_topk, float scale, device int* PICK,
 +                                        device float* WTS, threadgroup Dsv41PlanTgTurbo& m, uint t, uint nt) {
 +#if TF_DSV41_TOPP_ON && TF_CTL == 0
@@ -1639,25 +1826,27 @@ index 0000000000..024b8aa141
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
 +            atomic_store_explicit(&m.cursor[x], 0u, memory_order_relaxed);
-+            atomic_store_explicit(&m.count[x], 0u, memory_order_relaxed);
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        const int base_min_k = min(topk, int(TF_DSV41_MIN_K));
++        const bool coalesced = (nrows >= 16);
 +        bool core_keep[TF_DSV41_TOPK];
 +        int rnk[TF_DSV41_TOPK];
 +        float rw[TF_DSV41_TOPK];
++        float f[TF_DSV41_TOPK];
 +        float rtot = 0.0f;
 +        if (t < uint(nrows)) {
-+            const int row_min_k = (t == 0u && nrows <= 32) ? min(topk, base_min_k + 1) : base_min_k;
++            const int row_min_k = (t == 0u && nrows <= 64) ? min(topk, base_min_k + 1) : base_min_k;
 +            const size_t base = size_t(t) * size_t(stride_topk);
 +            for (int i = 0; i < topk; ++i) {
 +                rw[i] = WTS[base + i];
 +                rtot += rw[i];
 +                core_keep[i] = true;
 +                rnk[i] = i;
++                f[i] = 0.0f;
 +            }
 +            if (rtot > 0.0f) {
-+                float f[TF_DSV41_TOPK], excl[TF_DSV41_TOPK];
++                float excl[TF_DSV41_TOPK];
 +                for (int i = 0; i < topk; ++i) f[i] = rw[i] / rtot;
 +                for (int i = 0; i < topk; ++i) {
 +                    int rk = 0;
@@ -1674,16 +1863,43 @@ index 0000000000..024b8aa141
 +                    }
 +                }
 +                for (int i = 0; i < topk; ++i) {
-+                    core_keep[i] = (excl[i] < float(TF_DSV41_TOPP)) || (rnk[i] < row_min_k);
++                    core_keep[i] = coalesced ? (rnk[i] < row_min_k)
++                                             : ((excl[i] < float(TF_DSV41_TOPP)) || (rnk[i] < row_min_k));
 +                    const uint eid = m.ids[t * uint(topk) + uint(i)];
-+                    if (eid < uint(TF_DSV41_E)) {
-+                        if (core_keep[i]) atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
-+                        if (rnk[i] < 4) atomic_fetch_add_explicit(&m.count[eid], 1u, memory_order_relaxed);
++                    if (core_keep[i] && eid < uint(TF_DSV41_E)) {
++                        atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
 +                    }
 +                }
 +            }
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (coalesced) {
++            if (t < uint(nrows) && rtot > 0.0f) {
++                float mass = 0.0f;
++                for (int i = 0; i < topk; ++i) {
++                    const uint eid = m.ids[t * uint(topk) + uint(i)];
++                    const bool warm_hi = (rnk[i] < 4) && eid < uint(TF_DSV41_E) &&
++                        (atomic_load_explicit(&m.cursor[eid], memory_order_relaxed) != 0u);
++                    if (core_keep[i] || warm_hi) {
++                        core_keep[i] = true;
++                        mass += f[i];
++                    }
++                }
++                for (int rk = 0; rk < topk && mass < float(TF_DSV41_TOPP); ++rk) {
++                    for (int i = 0; i < topk; ++i) {
++                        if (rnk[i] == rk && !core_keep[i]) {
++                            core_keep[i] = true;
++                            mass += f[i];
++                            const uint eid = m.ids[t * uint(topk) + uint(i)];
++                            if (eid < uint(TF_DSV41_E))
++                                atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
++                            break;
++                        }
++                    }
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
 +        if (t < uint(nrows) && rtot > 0.0f) {
 +            const size_t base = size_t(t) * size_t(stride_topk);
 +            int nk = 0;
@@ -1735,12 +1951,15 @@ index 0000000000..024b8aa141
 +    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 +    threadgroup Dsv41PlanTgTurbo m;
 +    threadgroup uint last[1];
-+    const uint row_groups = (uint(a.rows) + ga.rows_group - 1u) / ga.rows_group;
++    const uint rg = ga.rows_group & 0xFFu;
++    const uint gx_up = (ga.rows_group >> 8u) & 0xFFFu;
++    const uint gx_dn = (ga.rows_group >> 20u) & 0xFFFu;
++    const uint row_groups = (uint(a.rows) + rg - 1u) / rg;
 +    const uint col_groups = ng / max(row_groups, 1u);
 +    const bool split4 = (TF_DSV41_TOPP_ON != 0 && TF_GCTL == 0 && (ga.k & 7u) == 0u && col_groups == (TF_DSV41_E + 3u) / 4u);
 +    const uint col = split4 ? ((g % col_groups) * 4u + (sg >> 1u)) : ((g % col_groups) * 8u + sg);
 +    const uint k = ga.k;
-+    const int rlo = int((g / col_groups) * ga.rows_group), rhi = min(a.rows, rlo + int(ga.rows_group));
++    const int rlo = int((g / col_groups) * rg), rhi = min(a.rows, rlo + int(rg));
 +    if (split4 && k > 0u) {
 +        const uint k8 = k >> 3u;
 +        const uint half_sg = sg & 1u;
@@ -2024,37 +2243,109 @@ index 0000000000..024b8aa141
 +        if (x < uint(TF_DSV41_E)) atomic_fetch_add_explicit(&m.count[x], 1u, memory_order_relaxed);
 +    }
 +    threadgroup_barrier(mem_flags::mem_threadgroup);
-+    uint run_n = 0u, run_s = 0u;
++    const bool bucketed = (gx_up != 0u && gx_dn != 0u);
++    uint run_n = 0u, run_s = 0u, run_b0 = 0u, run_b1 = 0u, run_b2 = 0u, run_b3 = 0u;
 +    for (uint b0 = 0u; b0 < uint(TF_DSV41_E); b0 += nt) {
 +        const uint x = b0 + t;
 +        const uint n = x < uint(TF_DSV41_E) ? atomic_load_explicit(&m.count[x], memory_order_relaxed) : 0u;
 +        const uint before_n = simd_prefix_exclusive_sum(n);
-+        const uint before_s = simd_prefix_exclusive_sum(n > 0u ? 1u : 0u);
-+        if (lane == 31u) {
-+            m.part_n[sg] = before_n + n;
-+            m.part_s[sg] = before_s + (n > 0u ? 1u : 0u);
-+        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+        uint base_n = run_n, base_s = run_s;
-+        for (uint q = 0u; q < sg; ++q) {
-+            base_n += m.part_n[q];
-+            base_s += m.part_s[q];
-+        }
-+        if (x < uint(TF_DSV41_E)) {
-+            m.start[x] = base_n + before_n;
-+            if (n > 0u) {
-+                slots[3u * (base_s + before_s)] = x;
-+                slots[3u * (base_s + before_s) + 1u] = base_n + before_n;
-+                slots[3u * (base_s + before_s) + 2u] = n;
++        if (bucketed) {
++            const uint c0 = (n == 1u) ? 1u : 0u;
++            const uint c1 = (n >= 2u && n <= 4u) ? 1u : 0u;
++            const uint c2 = (n >= 5u && n <= 6u) ? 1u : 0u;
++            const uint c3 = (n >= 7u) ? 1u : 0u;
++            const uint bf0 = simd_prefix_exclusive_sum(c0);
++            const uint bf1 = simd_prefix_exclusive_sum(c1);
++            const uint bf2 = simd_prefix_exclusive_sum(c2);
++            const uint bf3 = simd_prefix_exclusive_sum(c3);
++            if (lane == 31u) {
++                m.part_n[sg] = before_n + n;
++                m.part_b0[sg] = bf0 + c0;
++                m.part_b1[sg] = bf1 + c1;
++                m.part_b2[sg] = bf2 + c2;
++                m.part_b3[sg] = bf3 + c3;
 +            }
-+        }
-+        for (uint q = 0u; q < 8u; ++q) {
-+            run_n += m.part_n[q];
-+            run_s += m.part_s[q];
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            uint base_n = run_n, base_0 = run_b0, base_1 = run_b1, base_2 = run_b2, base_3 = run_b3;
++            for (uint q = 0u; q < sg; ++q) {
++                base_n += m.part_n[q];
++                base_0 += m.part_b0[q];
++                base_1 += m.part_b1[q];
++                base_2 += m.part_b2[q];
++                base_3 += m.part_b3[q];
++            }
++            if (x < uint(TF_DSV41_E)) {
++                m.start[x] = base_n + before_n;
++                if (c0 != 0u) m.b_off[x] = ushort(base_0 + bf0);
++                else if (c1 != 0u) m.b_off[x] = ushort(base_1 + bf1);
++                else if (c2 != 0u) m.b_off[x] = ushort(base_2 + bf2);
++                else if (c3 != 0u) m.b_off[x] = ushort(base_3 + bf3);
++            }
++            for (uint q = 0u; q < 8u; ++q) {
++                run_n += m.part_n[q];
++                run_b0 += m.part_b0[q];
++                run_b1 += m.part_b1[q];
++                run_b2 += m.part_b2[q];
++                run_b3 += m.part_b3[q];
++            }
++        } else {
++            const uint before_s = simd_prefix_exclusive_sum(n > 0u ? 1u : 0u);
++            if (lane == 31u) {
++                m.part_n[sg] = before_n + n;
++                m.part_s[sg] = before_s + (n > 0u ? 1u : 0u);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            uint base_n = run_n, base_s = run_s;
++            for (uint q = 0u; q < sg; ++q) {
++                base_n += m.part_n[q];
++                base_s += m.part_s[q];
++            }
++            if (x < uint(TF_DSV41_E)) {
++                m.start[x] = base_n + before_n;
++                if (n > 0u) {
++                    slots[3u * (base_s + before_s)] = x;
++                    slots[3u * (base_s + before_s) + 1u] = base_n + before_n;
++                    slots[3u * (base_s + before_s) + 2u] = n;
++                }
++            }
++            for (uint q = 0u; q < 8u; ++q) {
++                run_n += m.part_n[q];
++                run_s += m.part_s[q];
++            }
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +    }
-+    if (t == 0u) nslots[0] = run_s;
++    if (bucketed) {
++        for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
++            const uint n = atomic_load_explicit(&m.count[x], memory_order_relaxed);
++            if (n > 0u) {
++                const uint sidx = (n == 1u) ? uint(m.b_off[x])
++                                : (n <= 4u) ? (run_b0 + uint(m.b_off[x]))
++                                : (n <= 6u) ? (run_b0 + run_b1 + uint(m.b_off[x]))
++                                            : (run_b0 + run_b1 + run_b2 + uint(m.b_off[x]));
++                slots[3u * sidx] = x;
++                slots[3u * sidx + 1u] = m.start[x];
++                slots[3u * sidx + 2u] = n;
++            }
++        }
++        if (t == 0u) {
++            nslots[0] = run_b0 + run_b1 + run_b2 + run_b3;
++            nslots[1] = run_b0;
++            nslots[2] = run_b1;
++            nslots[3] = run_b2;
++            nslots[4] = run_b3;
++            nslots[8] = gx_up;  nslots[9] = run_b0;  nslots[10] = 1u; nslots[11] = 0u;
++            nslots[12] = gx_up; nslots[13] = run_b1; nslots[14] = 1u; nslots[15] = 0u;
++            nslots[16] = gx_up; nslots[17] = run_b2; nslots[18] = 1u; nslots[19] = 0u;
++            nslots[20] = gx_up; nslots[21] = run_b3; nslots[22] = 1u; nslots[23] = 0u;
++            nslots[24] = gx_dn; nslots[25] = run_b0; nslots[26] = 1u; nslots[27] = 0u;
++            nslots[28] = gx_dn; nslots[29] = run_b1; nslots[30] = 1u; nslots[31] = 0u;
++            nslots[32] = gx_dn; nslots[33] = run_b2; nslots[34] = 1u; nslots[35] = 0u;
++            nslots[36] = gx_dn; nslots[37] = run_b3; nslots[38] = 1u; nslots[39] = 0u;
++        }
++    } else if (t == 0u) {
++        nslots[0] = run_s;
++    }
 +    threadgroup_barrier(mem_flags::mem_threadgroup);
 +    for (uint p = t; p < np; p += nt) {
 +        const uint x = m.ids[p];
@@ -2381,6 +2672,26 @@ index f8b79b59c6..b6e6b7fb36 100644
 +    .{ .name = "dsv41 route backbone gate plan turbo tf_dsv41_route_gate_plan_turbo", .threads = 256, .tg_memory = 6224, .reserved = 256 },
 +    .{ .name = "dsv41 route drafter gate plan turbo tf_dsv41_route_gate_plan_turbo", .threads = 256, .tg_memory = 2384, .reserved = 256 },
  };
+diff --git a/zig/src/families/deepseek_v41/calib_lanes.zig b/zig/src/families/deepseek_v41/calib_lanes.zig
+index 8fc51753ba..a033943fbd 100644
+--- a/zig/src/families/deepseek_v41/calib_lanes.zig
++++ b/zig/src/families/deepseek_v41/calib_lanes.zig
+@@ -251,13 +251,13 @@ pub fn boot(gpa: Allocator, io: std.Io, d: Device, dir: []const u8, k: calib_env
+     var line: [512]u8 = undefined;
+     var wr = std.Io.Writer.fixed(&line);
+     var first = true;
+-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
++    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32, 48, 64 }) |r| if (r <= got.costs.verify.len) {
+         wr.print("{s}{d}", .{ if (first) "" else "/", r }) catch {};
+         first = false;
+     };
+     wr.writeAll(" rows ") catch {};
+     first = true;
+-    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32 }) |r| if (r <= got.costs.verify.len) {
++    for ([_]u32{ 1, 2, 4, 6, 8, 16, 17, 24, 32, 48, 64 }) |r| if (r <= got.costs.verify.len) {
+         wr.print("{s}{d:.1}", .{ if (first) "" else ", ", got.costs.windowMs(r) }) catch {};
+         first = false;
+     };
 diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
 index 1e09d26611..d24b4388ee 100644
 --- a/zig/src/families/deepseek_v41/draft/depth.zig
@@ -3041,7 +3352,7 @@ index b39c64c9ee..7bd6bd6bd5 100644
 +    return false;
  }
 diff --git a/zig/src/families/deepseek_v41/metal/boot.zig b/zig/src/families/deepseek_v41/metal/boot.zig
-index 8f1ce06c5b..78d145831d 100644
+index 8f1ce06c5b..7989255cbd 100644
 --- a/zig/src/families/deepseek_v41/metal/boot.zig
 +++ b/zig/src/families/deepseek_v41/metal/boot.zig
 @@ -146,7 +146,9 @@ pub const Boot = struct {
@@ -3098,7 +3409,7 @@ index 8f1ce06c5b..78d145831d 100644
 +            @intFromFloat(@round(std.math.clamp(tv, 0.0, 1.0) * 1000.0))
 +        else
 +            0;
-+        h.update(&.{ @intFromBool(drafts), dense_m, head_m, nax_m, @truncate(topp_q), @truncate(topp_q >> 8), 17 });
++        h.update(&.{ @intFromBool(drafts), dense_m, head_m, nax_m, @truncate(topp_q), @truncate(topp_q >> 8), 24 });
          if (bound) |bn| {
              const cfg_bytes = try bn.readConfig(a);
              defer a.free(cfg_bytes);
@@ -3120,7 +3431,7 @@ index 8f1ce06c5b..78d145831d 100644
                  return .{ .a = b.a, .host = &b.eng, .source = b.st_rows.?.source(), .stats = &b.st_rows.?.stats };
              },
 diff --git a/zig/src/families/deepseek_v41/metal/calib.zig b/zig/src/families/deepseek_v41/metal/calib.zig
-index 56d869b530..6983f484b8 100644
+index 56d869b530..9f3090cc21 100644
 --- a/zig/src/families/deepseek_v41/metal/calib.zig
 +++ b/zig/src/families/deepseek_v41/metal/calib.zig
 @@ -110,7 +110,10 @@ const Held = struct {
@@ -3130,16 +3441,18 @@ index 56d869b530..6983f484b8 100644
 -    _ = try cm.methodFrom(&calib_env.env, cm.launch_bound);
 +    var base = cm.launch_bound;
 +    base.warm = 2;
-+    base.budget_ms = 3000;
++    base.budget_ms = 5000;
 +    _ = try cm.methodFrom(&calib_env.env, base);
      var rig: Rig = .{ .s = s };
      const held = Held.enter(s);
      defer held.leave();
-@@ -132,7 +135,7 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
+@@ -131,8 +134,8 @@ pub fn run(gpa: Allocator, io: std.Io, dir: []const u8, k: calib_env.Knobs, want
+         .drop_window = Rig.drop,
          .detach = Rig.detach,
          .ingest = if (s.ad != null) Rig.ingest else null,
-         .wide = &cm.launch_wide,
+-        .wide = &cm.launch_wide,
 -        .base = cm.launch_bound,
++        .wide = &cm.wide,
 +        .base = base,
          .store = std.ascii.eqlIgnoreCase(mode, "zig"),
      };
@@ -3277,10 +3590,10 @@ index f71597f703..48e04c4be9 100644
  
  test "dsv41 csa2 nax defaults off and validates 16-head prompt geometry" {
 diff --git a/zig/src/families/deepseek_v41/metal/ctx.zig b/zig/src/families/deepseek_v41/metal/ctx.zig
-index efbcf450cf..83fb2cc1d1 100644
+index efbcf450cf..e69830f756 100644
 --- a/zig/src/families/deepseek_v41/metal/ctx.zig
 +++ b/zig/src/families/deepseek_v41/metal/ctx.zig
-@@ -110,18 +110,31 @@ pub const Ctx = struct {
+@@ -110,18 +110,40 @@ pub const Ctx = struct {
          // an EXL3 layer's FP8 fields are empty: a launch that reaches one is refused, never run on them
          if (w.n == 0 or w.k == 0) return error.UnwiredExl3Projection;
          const call: fp8.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .split = fp8.splitOf(w.k), .out = if (f32_out) .f32 else .bf16 };
@@ -3294,9 +3607,18 @@ index efbcf450cf..83fb2cc1d1 100644
          const t = pipelines.fp8_tile;
          const tc: t.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .out = if (f32_out) .f32 else .bf16 };
          if (t.takes(tc, b.n)) return t.encode(&x.p.tile, e, cv(t.Ref, in), cv(t.Ref, w.w), cv(t.Ref, w.s), cv(t.Ref, out), tc, .{ .n = b.n, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys });
-+        if (x.rows > fp8.max_rows and b.n == 1) {
++        if (x.rows > fp8.max_rows) {
 +            const m = pipelines.fp8_mma;
-+            return m.encode(&x.p.mma, e, cv(m.Ref, in), cv(m.Ref, w.w), cv(m.Ref, w.s), cv(m.Ref, out), .{ .k = w.k, .n = w.n, .rows = x.rows, .out = if (f32_out) .f32 else .bf16 });
++            const call_m: m.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .out = if (f32_out) .f32 else .bf16 };
++            for (0..b.n) |bi| {
++                const i: i64 = @intCast(bi);
++                const xi: Ref = .{ .buf = in.buf, .off = @intCast(@as(i64, @intCast(in.off)) + i * b.xs) };
++                const wi: Ref = .{ .buf = w.w.buf, .off = @intCast(@as(i64, @intCast(w.w.off)) + i * b.ws) };
++                const si: Ref = .{ .buf = w.s.buf, .off = @intCast(@as(i64, @intCast(w.s.off)) + i * b.ss) };
++                const yi: Ref = .{ .buf = out.buf, .off = @intCast(@as(i64, @intCast(out.off)) + i * b.ys) };
++                try m.encode(&x.p.mma, e, cv(m.Ref, xi), cv(m.Ref, wi), cv(m.Ref, si), cv(m.Ref, yi), call_m);
++            }
++            return;
 +        }
          try fp8.encodeWhole(&x.p.fp8, e, cv(fp8.Ref, in), cv(fp8.Ref, w.w), cv(fp8.Ref, w.s), cv(fp8.Ref, out), call, b);
      }
@@ -3334,10 +3656,28 @@ index 52371df5b5..368b4e71fd 100644
  
  /// LM head on LBF11 weights: 8-SG launches of at most 8 rows, one tree a row at any row count (#11182).
 diff --git a/zig/src/families/deepseek_v41/metal/dspark.zig b/zig/src/families/deepseek_v41/metal/dspark.zig
-index 775475fba2..5187db18d3 100644
+index 775475fba2..aee4024558 100644
 --- a/zig/src/families/deepseek_v41/metal/dspark.zig
 +++ b/zig/src/families/deepseek_v41/metal/dspark.zig
-@@ -146,7 +146,8 @@ pub const Pass = struct {
+@@ -37,6 +37,9 @@ pub fn fitsTables(start: u64, n: u32, positions: usize) bool {
+     return need <= positions and start <= @as(u64, positions) - need;
+ }
+ 
++/// One slot's contiguous prefix ingest request for batched multi-slot fallback ingest.
++pub const IngestItem = struct { slot: u32, start: u64, taps: Taps, first_row: u32, count: u32 };
++
+ /// A slot's committed rows from the target: bf16 [rows][targets * hidden] at `off` of `buf` (the slot's taps).
+ pub const Taps = struct { buf: mtl.Buffer, off: usize = 0, rows: u32 };
+ 
+@@ -75,6 +78,7 @@ pub const Options = struct {
+ 
+ /// The drafter's state and working buffers; the config, kernels, scratch, rope tables and heads are borrowed.
+ pub const Pass = struct {
++    pub const max_batch_ingests = R;
+     a: std.mem.Allocator,
+     c: *const Config,
+     p: *const pipelines.Pipelines,
+@@ -146,7 +150,8 @@ pub const Pass = struct {
          errdefer x.undo.deinit();
          if (opt.gpu_chain and w.conf != null and mkv.takes(c.dspark_markov_rank)) {
              const mk_topk: u32 = if (opt.markov_topk > 0) @min(@min(opt.markov_topk, mkv.max_topk), c.vocab) else 0;
@@ -3347,7 +3687,7 @@ index 775475fba2..5187db18d3 100644
          }
          x.resident = x.holdResident();
          return x;
-@@ -212,10 +213,11 @@ pub const Pass = struct {
+@@ -212,10 +217,11 @@ pub const Pass = struct {
          return x.adapt.blockOf(slot, x.opt.narrow, x.c.dspark_block);
      }
  
@@ -3360,7 +3700,85 @@ index 775475fba2..5187db18d3 100644
          return n;
      }
  
-@@ -349,6 +351,20 @@ pub const Pass = struct {
+@@ -339,6 +345,77 @@ pub const Pass = struct {
+         x.runs[slot].land(start + skip, keep);
+     }
+ 
++    /// Batched multi-slot queued ingest: 1 command buffer reading main_proj + 3x wkv once across all items.
++    pub fn ingestBatchQueued(x: *Pass, items: []const IngestItem) !void {
++        if (items.len == 0) return;
++        if (items.len == 1) {
++            const it = items[0];
++            var rbuf: [R]u32 = undefined;
++            if (it.count <= R) {
++                for (0..it.count) |i| rbuf[i] = it.first_row + @as(u32, @intCast(i));
++                return x.ingestQueued(it.slot, it.start, it.taps, rbuf[0..it.count]);
++            }
++        }
++        var slots: [R]u32 = undefined;
++        var starts: [R]u64 = undefined;
++        var counts: [R]u32 = undefined;
++        var ends: [R]u64 = undefined;
++        var tap_refs: [R]Taps = undefined;
++        var r0s: [R]u32 = undefined;
++        var total: u32 = 0;
++        const row_bytes = x.c.dspark_targets.len * x.c.hidden * 2;
++        for (items, 0..) |it, i| {
++            if (it.slot >= x.runs.len) return error.Slots;
++            if (it.count == 0 or it.first_row + it.count > it.taps.rows) return error.NotAPrefix;
++            const sp = ingestSpan(it.count, x.c.window);
++            const kn: u32 = @intCast(sp.count);
++            if (it.start + sp.skip + kn > x.tables.positions) return error.PastLimit;
++            if (total + kn > x.ib.cap) return error.BadRows;
++            slots[i] = it.slot;
++            starts[i] = it.start + sp.skip;
++            counts[i] = kn;
++            ends[i] = it.start + it.count;
++            tap_refs[i] = .{ .buf = it.taps.buf, .off = it.taps.off + @as(usize, it.first_row + @as(u32, @intCast(sp.skip))) * row_bytes, .rows = kn };
++            r0s[i] = total;
++            total += kn;
++        }
++        if (x.queued[x.queued.len - 1] != null) try x.settle();
++        const refs = try x.ib.writePlanBatch(x.c, x.ingest_ring, slots[0..items.len], starts[0..items.len], counts[0..items.len]);
++        x.ingest_ring = (x.ingest_ring + 1) % st.IngestBuf.ring_slots;
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const t0 = if (x.prof) |q| q.clock() else 0;
++        const cb = x.queue.commandBuffer();
++        const gpu_undo = x.hasQueued();
++        for (0..items.len) |i| {
++            if (gpu_undo) {
++                x.undo.encodeSettleAndSave(cb, slots[i], ends[i], starts[i], counts[i]);
++            } else {
++                x.undo.settle(slots[i], ends[i]);
++                x.undo.save(slots[i], starts[i], counts[i]);
++            }
++        }
++        const ce = cb.compute(.concurrent);
++        const k = x.w.mainProjK();
++        const k_bytes = @as(usize, k) * 2;
++        for (tap_refs[0..items.len], r0s[0..items.len]) |tp, r0| {
++            const dst: Ref = .{ .buf = x.ib.quant.buf, .off = x.ib.quant.off + @as(usize, r0) * k_bytes };
++            @import("calls.zig").actqRows(x.p, ce, .{ .buf = tp.buf, .off = tp.off }, dst, tp.rows, k) catch |err| {
++                ce.end();
++                return err;
++            };
++        }
++        ce.barrier();
++        const cx = x.ctx(refs.total);
++        st.ingestFromQuant(&cx, ce, x.w, &x.ib, x.rings, refs.pos, refs.dest) catch |err| {
++            ce.end();
++            return err;
++        };
++        ce.end();
++        try x.hold(cb, if (x.prof != null) .{ .start = t0, .events = .{ .ingest_wall, .ingest_gpu } } else null);
++        for (0..items.len) |i| x.runs[slots[i]].land(starts[i], counts[i]);
++    }
++
+     /// The ingest's encoders for `n` rows of `taps` using plan ingest rows `[r0 .. r0 + n)`.
+     pub fn encodeIngestAt(x: *const Pass, e: mtl.ComputeEncoder, taps: Taps, r0: u32, n: u32) !void {
+         const cx = x.ctx(n);
+@@ -349,6 +426,20 @@ pub const Pass = struct {
          return st.ingestConcurrent(&cx, e, x.w, &x.ib, .{ .buf = taps.buf, .off = taps.off }, x.rings, p, d);
      }
  
@@ -3381,19 +3799,19 @@ index 775475fba2..5187db18d3 100644
      /// The ingest's encoders for `n` rows of `taps` (from its first row) with the plan's ingest rows.
      pub fn encodeIngest(x: *const Pass, e: mtl.ComputeEncoder, taps: Taps, n: u32) !void {
          return x.encodeIngestAt(e, taps, 0, n);
-@@ -367,9 +383,9 @@ pub const Pass = struct {
+@@ -367,9 +458,9 @@ pub const Pass = struct {
          return m.topk > 0 or !x.needsTopK(p);
      }
  
 -    /// The most slots a launch carries (rows are limited to 16).
-+    /// The most slots a launch carries (up to max_rows=32 so 4+ concurrent streams share one launch).
++    /// The most slots a launch carries (up to 16 concurrent streams, or full-block up to R / dspark_block).
      pub fn group(x: *const Pass) u32 {
 -        return @max(1, R / x.c.dspark_block);
-+        return @max(1, @min(@as(u32, R), @max(R / x.c.dspark_block, @min(@as(u32, 8), R / 4))));
++        return @max(1, @min(@as(u32, R), @max(R / x.c.dspark_block, @min(@as(u32, 16), R / 4))));
      }
  
      /// The plan and the block ids of a launch for these asks (at most `group`, distinct slots).
-@@ -379,8 +395,8 @@ pub const Pass = struct {
+@@ -379,8 +470,8 @@ pub const Pass = struct {
          var l: Launch = .{ .rows = @intCast(asks.len * n), .n = n, .asks = asks, .gpu = x.mk != null };
          var any_topk = false;
          for (asks) |a| {
@@ -3403,6 +3821,73 @@ index 775475fba2..5187db18d3 100644
          }
          l.use_topk = l.gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
          if (l.gpu) for (asks, 0..) |a, j| x.mk.?.writeAsk(j, a.params);
+@@ -466,6 +557,11 @@ pub const Pass = struct {
+         return finish_.finish(x, l, out);
+     }
+ 
++    /// Extract proposals for `l.asks` from GPU slot positions `slot_indices` (used for early subset collect).
++    pub fn finishSubset(x: *Pass, l: *const Launch, slot_indices: []const u8, out: []Proposal) !void {
++        return finish_.finishSubset(x, l, slot_indices, out);
++    }
++
+     const AllJob = struct {
+         x: *const Pass,
+         l: *const Launch,
+diff --git a/zig/src/families/deepseek_v41/metal/dspark_finish.zig b/zig/src/families/deepseek_v41/metal/dspark_finish.zig
+index 23507973ff..95a70ad7c4 100644
+--- a/zig/src/families/deepseek_v41/metal/dspark_finish.zig
++++ b/zig/src/families/deepseek_v41/metal/dspark_finish.zig
+@@ -10,6 +10,11 @@ const Proposal = dspark.Proposal;
+ 
+ /// Candidates and the Markov chain over a launch's head outputs, each ask's results into `out` (its order).
+ pub fn finish(x: *Pass, l: *const Launch, out: []Proposal) !void {
++    return finishSubset(x, l, null, out);
++}
++
++/// Extract proposals for `l.asks` from GPU slot positions `slot_indices[k]` (or `0..l.asks.len` when null).
++pub fn finishSubset(x: *Pass, l: *const Launch, slot_indices: ?[]const u8, out: []Proposal) !void {
+     const start = if (x.prof) |p| p.clock() else 0;
+     defer if (x.prof) |p| p.event(.finish, p.clock() -| start);
+     const n: usize = l.n;
+@@ -18,7 +23,8 @@ pub fn finish(x: *Pass, l: *const Launch, out: []Proposal) !void {
+     const D: usize = x.c.hidden;
+     const V: usize = x.c.vocab;
+     if (out.len != l.asks.len) return error.BadOutput;
+-    if (l.gpu) return finishGpu(x, l, out, k);
++    if (slot_indices) |si| if (si.len != l.asks.len) return error.BadOutput;
++    if (l.gpu) return finishGpu(x, l, slot_indices, out, k);
+     var arena = std.heap.ArenaAllocator.init(x.a);
+     defer arena.deinit();
+     const sa = arena.allocator();
+@@ -29,7 +35,8 @@ pub fn finish(x: *Pass, l: *const Launch, out: []Proposal) !void {
+     const hid = try sa.alloc(f32, n * D);
+     const mk = x.markov();
+     try host.dspark.candidateRows(logits, V, k, cand, base);
+-    for (l.asks, out, 0..) |a, *o, j| {
++    for (l.asks, out, 0..) |a, *o, ai| {
++        const j: usize = if (slot_indices) |si| si[ai] else ai;
+         if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
+         const cd = cand[j * n * k ..][0 .. n * k];
+         const cv = base[j * n * k ..][0 .. n * k];
+@@ -43,7 +50,7 @@ pub fn finish(x: *Pass, l: *const Launch, out: []Proposal) !void {
+ }
+ 
+ /// A GPU chain's results: drafts and confidences as left on GPU; top-K GPU candidates copied directly for trees.
+-fn finishGpu(x: *Pass, l: *const Launch, out: []Proposal, k: usize) !void {
++fn finishGpu(x: *Pass, l: *const Launch, slot_indices: ?[]const u8, out: []Proposal, k: usize) !void {
+     const n: usize = l.n;
+     const B: usize = x.c.dspark_block;
+     const m = &x.mk.?;
+@@ -54,7 +61,8 @@ fn finishGpu(x: *Pass, l: *const Launch, out: []Proposal, k: usize) !void {
+     var cpu_base: ?[]f32 = null;
+     defer if (cpu_cand) |b| x.a.free(b);
+     defer if (cpu_base) |b| x.a.free(b);
+-    for (l.asks, out, 0..) |a, *o, j| {
++    for (l.asks, out, 0..) |a, *o, ai| {
++        const j: usize = if (slot_indices) |si| si[ai] else ai;
+         if (o.drafts.len != B or o.conf.len != B) return error.BadOutput;
+         @memcpy(o.drafts[0..n], drafts[j * n ..][0..n]);
+         @memcpy(o.conf[0..n], conf[j * n ..][0..n]);
 diff --git a/zig/src/families/deepseek_v41/metal/dspark_head.zig b/zig/src/families/deepseek_v41/metal/dspark_head.zig
 index 07a43e958f..158c34bc8f 100644
 --- a/zig/src/families/deepseek_v41/metal/dspark_head.zig
@@ -3427,10 +3912,42 @@ index 07a43e958f..158c34bc8f 100644
  pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !?Head {
      const n: usize = c.vocab;
 diff --git a/zig/src/families/deepseek_v41/metal/dspark_stage.zig b/zig/src/families/deepseek_v41/metal/dspark_stage.zig
-index 61c1e2858b..21e852db12 100644
+index 61c1e2858b..4c88ff5a64 100644
 --- a/zig/src/families/deepseek_v41/metal/dspark_stage.zig
 +++ b/zig/src/families/deepseek_v41/metal/dspark_stage.zig
-@@ -217,7 +217,7 @@ pub fn ingest(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, taps:
+@@ -161,6 +161,31 @@ pub const IngestBuf = struct {
+         return plus(base, stage_idx * ib.kv_stride);
+     }
+ 
++    /// Write multi-slot ingest positions and destination ring rows into ring slot `ring_idx`.
++    pub fn writePlanBatch(ib: *const IngestBuf, c: *const Config, ring_idx: u32, slots: []const u32, starts: []const u64, counts: []const u32) !struct { pos: Ref, dest: Ref, total: u32 } {
++        var total: u32 = 0;
++        for (counts) |n| total += n;
++        if (total == 0 or total > ib.cap) return error.BadRows;
++        const stride_ints: usize = 2 * @as(usize, ib.cap);
++        const base_ints: usize = @as(usize, ring_idx % ring_slots) * stride_ints;
++        const all = ib.plan_buf.slice(i32, ring_slots * stride_ints);
++        const ipos = all[base_ints..][0..ib.cap];
++        const idest = all[base_ints + ib.cap ..][0..ib.cap];
++        var at: usize = 0;
++        for (slots, starts, counts) |slot, start, n| {
++            for (0..n) |r| {
++                ipos[at] = @intCast(start + r);
++                idest[at] = @intCast(plan_.ringRow(c, slot, start + r));
++                at += 1;
++            }
++        }
++        return .{
++            .pos = .{ .buf = ib.plan_buf, .off = base_ints * 4 },
++            .dest = .{ .buf = ib.plan_buf, .off = (base_ints + ib.cap) * 4 },
++            .total = total,
++        };
++    }
++
+     /// Write `n` ingest positions and destination ring rows into ring slot `ring_idx` (disjoint from queued CBs).
+     pub fn writePlan(ib: *const IngestBuf, c: *const Config, ring_idx: u32, slot: u32, start: u64, n: u32) !struct { pos: Ref, dest: Ref } {
+         if (n == 0 or n > ib.cap) return error.BadRows;
+@@ -217,7 +242,7 @@ pub fn ingest(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, taps:
  
  /// Dense FP8 projection for ingest: decode kernels up to 16 rows, bit-equal prompt MMA above 16 rows.
  fn projIngest(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref) !void {
@@ -3439,7 +3956,7 @@ index 61c1e2858b..21e852db12 100644
          const m = pipelines.fp8_mma;
          return m.encode(&x.p.mma, e, ctx_.cv(m.Ref, in), ctx_.cv(m.Ref, w.w), ctx_.cv(m.Ref, w.s), ctx_.cv(m.Ref, out), .{ .k = w.k, .n = w.n, .rows = x.rows, .out = .bf16 });
      }
-@@ -227,7 +227,7 @@ fn projIngest(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out
+@@ -227,7 +252,7 @@ fn projIngest(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out
  const Nax32Args = extern struct { K: u32, N: u32, R: u32, xs: i64, ws: i64, ss: i64, ys: i64 };
  
  fn fitsNax32(w: weights.Fp8, rows: u32) bool {
@@ -3448,7 +3965,7 @@ index 61c1e2858b..21e852db12 100644
  }
  
  fn encodeNax32(nax32: *const [2][2]mtl.Pipeline, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref, rows: u32, f32_out: bool) void {
-@@ -245,6 +245,10 @@ fn encodeNax32(nax32: *const [2][2]mtl.Pipeline, e: mtl.ComputeEncoder, in: Ref,
+@@ -245,6 +270,10 @@ fn encodeNax32(nax32: *const [2][2]mtl.Pipeline, e: mtl.ComputeEncoder, in: Ref,
  
  /// Wide-K main_proj (K=15360): NAX32 when fp8_dec is active, else bit-equal fp8_tile at 1..16 rows.
  fn projMain(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref) !void {
@@ -3459,7 +3976,7 @@ index 61c1e2858b..21e852db12 100644
      if (x.p.fp8_dec != null and x.rows <= pipelines.max_rows) return x.proj(e, in, w, out, false);
      if (x.rows <= pipelines.max_rows and pipelines.fp8.splitOf(w.k) == 1) {
          const t = pipelines.fp8_tile;
-@@ -265,11 +269,16 @@ fn projIngestLayer(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weig
+@@ -265,11 +294,16 @@ fn projIngestLayer(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weig
  
  /// Concurrent batched ingest (1..window rows): mainRows, parallel stages' wkv, then parallel stages' keyStore.
  pub fn ingestConcurrent(x: *const Ctx, e: mtl.ComputeEncoder, d: *const dw.Weights, ib: *const IngestBuf, taps: Ref, rings: []const mtl.Buffer, pos: Ref, dest: Ref) !void {
@@ -3478,7 +3995,7 @@ index 61c1e2858b..21e852db12 100644
      if (d.main_proj_x3) |m| {
          try x.x3Proj(e, m, ib.quant, ib.h, false);
      } else {
-@@ -339,7 +348,7 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
+@@ -339,7 +373,7 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
      const D = c.head_dim;
      const table = x.table(w.layer);
      // wq_a and the key's wkv both read hq; fuse via projDual when fp8_dec is active
@@ -3487,7 +4004,7 @@ index 61c1e2858b..21e852db12 100644
          try x.projDual(e, s.hq, ctx_.fp8Of(w, .wq_a) orelse return error.MissingProjection, s.qa, ctx_.fp8Of(w, .wkv) orelse return error.MissingProjection, s.kv);
      } else {
          try x.lin(e, s.hq, w, .wq_a, s.qa);
-@@ -370,8 +379,14 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
+@@ -370,8 +404,14 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
      }
      e.barrier();
      if (fin) |m| pipelines.fused.mixFinish(&x.p.fused, e, m, R);
@@ -3504,7 +4021,7 @@ index 61c1e2858b..21e852db12 100644
          pipelines.decode_fused.wqbRope(&x.p.decode_fused.?, e, s.qrq, wb.w, wb.s, s.q, s.qrope, rows.pos, table, wb.k, wb.n, R, D, @intCast(x.tables.positions));
          e.barrier();
      } else {
-@@ -411,6 +426,7 @@ pub fn shape(x: *const Ctx) !moe.Shape {
+@@ -411,6 +451,7 @@ pub fn shape(x: *const Ctx) !moe.Shape {
          .topk = x.c.dspark_topk,
          .route = x.p.route_dspark orelse return error.NoDspark,
          .plan = x.p.gate_plan_dspark,
@@ -3512,7 +4029,7 @@ index 61c1e2858b..21e852db12 100644
      };
  }
  
-@@ -458,15 +474,25 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
+@@ -458,15 +499,25 @@ pub fn head(x: *const Ctx, e: mtl.ComputeEncoder, top: *const weights.Top, d: *c
          g.rmsnorm(gp, e, b.hf, d.norm, b.hfn, x.rows, c.hidden, c.eps);
          e.barrier();
      }
@@ -3566,7 +4083,7 @@ index 4c50823cd6..b52c60bff5 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/metal/early.zig b/zig/src/families/deepseek_v41/metal/early.zig
-index 12378d531d..64f704afab 100644
+index 12378d531d..a71f55a1df 100644
 --- a/zig/src/families/deepseek_v41/metal/early.zig
 +++ b/zig/src/families/deepseek_v41/metal/early.zig
 @@ -13,7 +13,7 @@ const iface = host.iface;
@@ -3578,7 +4095,27 @@ index 12378d531d..64f704afab 100644
  pub const raced = picks_.raced;
  pub const supported = picks_.supported;
  
-@@ -139,6 +139,10 @@ pub const Early = struct {
+@@ -45,7 +45,10 @@ const ChainSlot = struct {
+     slot: u32,
+     start: u64,
+     rows: u32,
++    /// row offset in target logits / pre_picks / tokens
+     r0: u32,
++    /// compact row offset in x.plan / ib.quant across armed slots
++    ir0: u32,
+     taps: mtl.Buffer,
+     /// the window's first rows the lanes asked ingested: the chain's own ingest when its picks accepted as many
+     deferred: ?u32 = null,
+@@ -57,6 +60,8 @@ const ChainSlot = struct {
+ const Chain = struct {
+     slots: [R]ChainSlot = undefined,
+     n_slots: usize = 0,
++    /// number of asks begun (subset 1..n_slots when a stream finishes at EOS/max_tokens)
++    n_asks: usize = 0,
+     /// maps caller's `begin(asks)` index k -> `slots[idx]`
+     ask_order: [R]u8 = @splat(0),
+     begun: bool = false,
+@@ -139,63 +144,76 @@ pub const Early = struct {
  
      /// Right after a window's command buffers: queue picks, accept, ingest and next draft pass.
      pub fn queue(e: *Early, group: []const iface.Segment, logits: mtl.Buffer, logits_off: usize, taps: []const mtl.Buffer) void {
@@ -3588,47 +4125,126 @@ index 12378d531d..64f704afab 100644
 +    pub fn queueWithPicks(e: *Early, group: []const iface.Segment, logits: mtl.Buffer, logits_off: usize, taps: []const mtl.Buffer, pre_picks: ?@import("forward.zig").Ref) void {
          const n_armed = e.n_armed;
          defer e.n_armed = 0;
-         // Early GPU picks do not apply grammar masks; the normal pass can use the target's host picks instead.
-@@ -168,11 +172,12 @@ pub const Early = struct {
+-        // Early GPU picks do not apply grammar masks; the normal pass can use the target's host picks instead.
+-        for (group) |g| if (g.masks.len > 0) return;
+         const x = e.x;
+         const c = x.c;
+-        const G = group.len;
+-        if (G == 0 or G != n_armed or G > x.group() or taps.len != G or e.chain != null) return;
++        if (group.len == 0 or n_armed == 0 or taps.len != group.len or e.chain != null) return;
+         var B: u32 = c.dspark_block;
+-        var total_rows: u32 = 0;
++        var group_rows: u32 = 0;
++        var armed_rows: u32 = 0;
+         var any_keyed = false;
+         var any_topk = false;
+         var gpu = x.mk != null;
+-        var ch: Chain = .{ .n_slots = G };
++        var ch: Chain = .{};
++        var armed_segs: [R]iface.Segment = undefined;
++        var M: usize = 0;
+         for (group, 0..) |g, j| {
+             const n: u32 = @intCast(g.tokens.len);
++            const seg_r0 = group_rows;
++            if (n == 0 or group_rows + n > R) return;
++            group_rows += n;
++            // Unarmed slots (copy drafts, fresh prefills, masked/unsupported rows) simply stay out of the early chain.
++            if (g.masks.len > 0 or g.slot >= x.runs.len or g.draws.len != n or !picks_.supported(g.sampling, c.vocab)) continue;
+             var matched = false;
+             for (e.armed[0..n_armed]) |ar| if (ar.slot == g.slot and ar.start == g.start and ar.rows == n) {
+                 matched = true;
+                 break;
+             };
+-            if (!matched or g.slot >= x.runs.len) return;
+-            for (group[0..j]) |prev| if (prev.slot == g.slot) return;
+-            if (!picks_.supported(g.sampling, c.vocab)) return;
+-            if (g.draws.len != n or n == 0 or total_rows + n > R) return;
++            if (!matched) continue;
++            for (ch.slots[0..M]) |prev| if (prev.slot == g.slot) return;
++            if (M >= x.group() or armed_rows + n > R) return;
+             B = @min(B, x.blockOf(g.slot));
              const keyed = if (g.sampling) |s| s.temperature > 0 else false;
              any_keyed = any_keyed or keyed;
              const p = host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale);
 -            gpu = gpu and x.drawsOnGpu(p);
              any_topk = any_topk or x.needsTopK(p);
+-            ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j] };
+-            total_rows += n;
 +            gpu = gpu and x.drawsOnGpu(p);
-             ch.slots[j] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = total_rows, .taps = taps[j] };
-             total_rows += n;
++            ch.slots[M] = .{ .slot = g.slot, .start = g.start, .rows = n, .r0 = seg_r0, .ir0 = armed_rows, .taps = taps[j] };
++            armed_segs[M] = g;
++            armed_rows += n;
++            M += 1;
          }
-+        B = @min(B, @max(@as(u32, 1), R / @as(u32, @intCast(G))));
-         if (G * B > R) return;
-         for (group) |g| if (!fitsTables(g.start, g.tokens.len, B, x.tables.positions)) return;
+-        if (G * B > R) return;
+-        for (group) |g| if (!fitsTables(g.start, g.tokens.len, B, x.tables.positions)) return;
++        if (M == 0) return;
++        ch.n_slots = M;
++        B = @min(B, @max(@as(u32, 1), R / @as(u32, @intCast(M))));
++        if (M * B > R) return;
++        for (armed_segs[0..M]) |g| if (!fitsTables(g.start, g.tokens.len, B, x.tables.positions)) return;
          ch.block = B;
-@@ -184,7 +189,7 @@ pub const Early = struct {
+         ch.gpu = gpu;
+         ch.use_topk = gpu and x.mk != null and x.mk.?.topk > 0 and any_topk;
+         const skew = e.skew_every > 0 and ch.slots[0].rows > 1 and (e.stats.queued + 1) % e.skew_every == 0;
+-        e.stage(group, &ch, B, skew);
++        e.stage(armed_segs[0..M], &ch, B, group_rows, skew);
+         const pool = mtl.objc.Pool.push();
          defer pool.pop();
          const started = if (x.prof) |p| p.clock() else 0;
          const cb = x.queue.commandBuffer();
 -        e.encode(cb, logits, logits_off, &ch, total_rows) catch return;
-+        e.encode(cb, logits, logits_off, &ch, total_rows, if (!skew) pre_picks else null) catch return;
++        e.encode(cb, logits, logits_off, &ch, group_rows, armed_rows, if (!skew) pre_picks else null) catch return;
          cb.commit();
          ch.cb = cb.retain();
          ch.profile_start = started;
-@@ -236,7 +241,7 @@ pub const Early = struct {
+         e.chain = ch;
+         e.stats.skewed += @intFromBool(skew);
+         e.stats.keyed += @intFromBool(any_keyed);
+-        e.stats.multi += @intFromBool(G > 1);
++        e.stats.multi += @intFromBool(M > 1);
+         e.stats.queued += 1;
+     }
+ 
+-    fn stage(e: *Early, group: []const iface.Segment, ch: *const Chain, B: u32, skew: bool) void {
++    fn stage(e: *Early, group: []const iface.Segment, ch: *const Chain, B: u32, group_rows: u32, skew: bool) void {
+         const x = e.x;
+         const c = x.c;
+         const G = group.len;
+@@ -204,6 +222,7 @@ pub const Early = struct {
+         const slot_descs: []picks_.Slot = @alignCast(std.mem.bytesAsSlice(picks_.Slot, e.state.contents()[slots_at..][0 .. R * @sizeOf(picks_.Slot)]));
+         const all_plans = e.plans.slice(i32, @as(usize, R) * R * slot_plan_ints);
+         const block: []u32 = @alignCast(std.mem.bytesAsSlice(u32, x.b.bytes(x.b.ids, 4 * G * B)));
++        for (row_specs[0..group_rows]) |*rs| rs.* = .{};
+         for (group, 0..) |g, j| {
+             const cs = ch.slots[j];
+             const n = cs.rows;
+@@ -212,7 +231,7 @@ pub const Early = struct {
+                 row_specs[cs.r0 + r] = picks_.Row.of(g.sampling, g.draws[r]);
+             }
+             const pos_base = g.start + 2;
+-            slot_descs[j] = .{ .r0 = cs.r0, .n = n, .block = B, .skew = @intFromBool(skew and j == 0), .pos_lo = @truncate(pos_base), .pos_hi = @truncate(pos_base >> 32) };
++            slot_descs[j] = .{ .r0 = cs.r0, .ir0 = cs.ir0, .n = n, .block = B, .skew = @intFromBool(skew and j == 0), .pos_lo = @truncate(pos_base), .pos_hi = @truncate(pos_base >> 32) };
+             if (ch.gpu) x.mk.?.writeAsk(j, host.dspark.Params.ofScaled(g.sampling, 0, e.draft_temp_scale));
+             for (0..n) |acc| {
+                 const m = all_plans[(j * R + acc) * slot_plan_ints ..][0..slot_plan_ints];
+@@ -236,7 +255,7 @@ pub const Early = struct {
          }
      }
  
 -    fn encode(e: *Early, cb: mtl.CommandBuffer, logits: mtl.Buffer, logits_off: usize, ch: *const Chain, total_rows: u32) !void {
-+    fn encode(e: *Early, cb: mtl.CommandBuffer, logits: mtl.Buffer, logits_off: usize, ch: *const Chain, total_rows: u32, pre_picks: ?@import("forward.zig").Ref) !void {
++    fn encode(e: *Early, cb: mtl.CommandBuffer, logits: mtl.Buffer, logits_off: usize, ch: *const Chain, group_rows: u32, armed_rows: u32, pre_picks: ?@import("forward.zig").Ref) !void {
          const x = e.x;
          const G: u32 = @intCast(ch.n_slots);
          if (x.hasQueued()) {
-@@ -248,13 +253,16 @@ pub const Early = struct {
+@@ -248,13 +267,16 @@ pub const Early = struct {
              }
          }
          const ce = cb.compute(.concurrent);
 -        e.picks.encodeRows(ce, .{ .buf = logits, .off = logits_off }, .{ .buf = e.state, .off = picks_at }, .{ .buf = e.state, .off = rows_at }, total_rows, x.c.vocab);
 -        ce.barrier();
 +        if (pre_picks == null) {
-+            e.picks.encodeRows(ce, .{ .buf = logits, .off = logits_off }, .{ .buf = e.state, .off = picks_at }, .{ .buf = e.state, .off = rows_at }, total_rows, x.c.vocab);
++            e.picks.encodeRows(ce, .{ .buf = logits, .off = logits_off }, .{ .buf = e.state, .off = picks_at }, .{ .buf = e.state, .off = rows_at }, group_rows, x.c.vocab);
 +            ce.barrier();
 +        }
 +        const p_ref = pre_picks orelse @import("forward.zig").Ref{ .buf = e.state, .off = picks_at };
@@ -3641,37 +4257,150 @@ index 12378d531d..64f704afab 100644
          ce.setBuffer(e.plans, 0, 4);
          ce.setBuffer(x.plan.buf, 0, 5);
          ce.setBuffer(x.b.ids.buf, x.b.ids.off, 6);
-@@ -262,12 +270,23 @@ pub const Early = struct {
+@@ -262,9 +284,20 @@ pub const Early = struct {
          if (ch.gpu) ce.setBuffer(x.mk.?.o.buf, mkv.Out.asks_at, 8) else ce.setBuffer(e.state, result_at, 8);
          ce.dispatchGroups(mtl.Size.of(G, 1, 1), mtl.Size.of(64, 1, 1));
          ce.barrier();
 -        for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
 -            if (j > 0) ce.barrier();
+-            x.encodeIngestAt(ce, .{ .buf = cs.taps, .rows = cs.rows }, cs.r0, cs.rows) catch |err| {
 +        if (ch.n_slots == 1) {
 +            const cs = ch.slots[0];
-             x.encodeIngestAt(ce, .{ .buf = cs.taps, .rows = cs.rows }, cs.r0, cs.rows) catch |err| {
-                 ce.end();
-                 return err;
-             };
++            x.encodeIngestAt(ce, .{ .buf = cs.taps, .rows = cs.rows }, cs.ir0, cs.rows) catch |err| {
++                ce.end();
++                return err;
++            };
 +        } else {
 +            var tp_buf: [R]dspark.Taps = undefined;
 +            var r0_buf: [R]u32 = undefined;
 +            for (ch.slots[0..ch.n_slots], 0..) |cs, j| {
 +                tp_buf[j] = .{ .buf = cs.taps, .rows = cs.rows };
-+                r0_buf[j] = cs.r0;
++                r0_buf[j] = cs.ir0;
 +            }
-+            x.encodeIngestBatched(ce, tp_buf[0..ch.n_slots], r0_buf[0..ch.n_slots], total_rows) catch |err| {
-+                ce.end();
-+                return err;
-+            };
++            x.encodeIngestBatched(ce, tp_buf[0..ch.n_slots], r0_buf[0..ch.n_slots], armed_rows) catch |err| {
+                 ce.end();
+                 return err;
+             };
+@@ -292,10 +325,10 @@ pub const Early = struct {
+         return false;
+     }
+ 
+-    /// The lanes begin the pass after the deferred rows: matches our queued chain's slots 1-to-1 (true), else not ours.
++    /// The lanes begin the pass after the deferred rows: matches a non-empty subset of our queued chain's slots (true).
+     pub fn begin(e: *Early, asks: []const iface.Ask) bool {
+         const ch = &(e.chain orelse return false);
+-        if (asks.len != ch.n_slots or ch.begun) return false;
++        if (asks.len == 0 or asks.len > ch.n_slots or ch.begun) return false;
+         var seen: [R]bool = @splat(false);
+         for (asks, 0..) |k, ai| {
+             var found: ?usize = null;
+@@ -315,14 +348,15 @@ pub const Early = struct {
+             const idx = ch.ask_order[ai];
+             ch.slots[idx].ask = .{ .slot = k.slot, .anchor = k.anchor, .start = k.start, .params = k.params };
          }
-         ce.barrier();
-         const l: dspark.Launch = .{ .rows = G * ch.block, .n = ch.block, .asks = &.{}, .gpu = ch.gpu, .use_topk = ch.use_topk };
++        ch.n_asks = asks.len;
+         ch.begun = true;
+         return true;
+     }
+ 
+-    /// The begun pass's results: the chain's when every slot's picks matched the host, else exact host fallback.
++    /// The begun pass's results: the chain's when every requested slot's picks matched the host, else exact host fallback.
+     pub fn collect(e: *Early, out: []dspark.Proposal) !void {
+         const ch = e.chain orelse return error.NothingBegun;
+-        if (!ch.begun or out.len != ch.n_slots) return error.NothingBegun;
++        if (!ch.begun or out.len != ch.n_asks) return error.NothingBegun;
+         e.chain = null;
+         var got: [R]Got = undefined;
+         try e.wait(ch, got[0..ch.n_slots]);
+@@ -331,34 +365,34 @@ pub const Early = struct {
+             e.stats.forced += 1;
+         }
+         var all_ok = true;
+-        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
++        for (0..ch.n_asks) |k| {
++            const idx = ch.ask_order[k];
++            const cs = ch.slots[idx];
++            const g = got[idx];
+             if (g.acc + 1 != cs.deferred.? or g.bonus != cs.ask.?.anchor) {
+                 all_ok = false;
+                 break;
+             }
+         }
++        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
++            const m = cs.deferred orelse {
++                try e.x.restoreUndo(cs.slot, cs.start);
++                continue;
++            };
++            if (g.acc + 1 == m) e.keepSlot(cs, m) else try e.replaceSlot(cs, m);
++        }
+         if (all_ok) {
+-            var asks_grp: [R]dspark.Ask = undefined;
+-            var props_grp: [R]dspark.Proposal = undefined;
+-            for (ch.slots[0..ch.n_slots]) |cs| e.keepSlot(cs, cs.deferred.?);
+-            for (0..ch.n_slots) |k| {
+-                const idx = ch.ask_order[k];
+-                asks_grp[idx] = ch.slots[idx].ask.?;
+-                props_grp[idx] = out[k];
+-            }
+-            const l: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_grp[0..ch.n_slots], .gpu = ch.gpu, .use_topk = ch.use_topk };
+-            try e.x.finish(&l, props_grp[0..ch.n_slots]);
++            var asks_out: [R]dspark.Ask = undefined;
++            for (0..ch.n_asks) |k| asks_out[k] = ch.slots[ch.ask_order[k]].ask.?;
++            const l: dspark.Launch = .{ .rows = @as(u32, @intCast(ch.n_slots)) * ch.block, .n = ch.block, .asks = asks_out[0..ch.n_asks], .gpu = ch.gpu, .use_topk = ch.use_topk };
++            try e.x.finishSubset(&l, ch.ask_order[0..ch.n_asks], out);
+             e.stats.used += 1;
+             return;
+         }
+         e.stats.dropped += 1;
+-        for (ch.slots[0..ch.n_slots], got[0..ch.n_slots]) |cs, g| {
+-            const m = cs.deferred.?;
+-            if (g.acc + 1 == m) e.keepSlot(cs, m) else try e.replaceSlot(cs, m);
+-        }
+         var caller_asks: [R]dspark.Ask = undefined;
+-        for (0..ch.n_slots) |k| caller_asks[k] = ch.slots[ch.ask_order[k]].ask.?;
+-        try e.x.propose(caller_asks[0..ch.n_slots], out);
++        for (0..ch.n_asks) |k| caller_asks[k] = ch.slots[ch.ask_order[k]].ask.?;
++        try e.x.propose(caller_asks[0..ch.n_asks], out);
+     }
+ 
+     /// Tests (`drain_every`): a begun chain drained before its collect, as the target's work would drain it.
+diff --git a/zig/src/families/deepseek_v41/metal/early_picks.zig b/zig/src/families/deepseek_v41/metal/early_picks.zig
+index 40b284bfd3..f768b8dc37 100644
+--- a/zig/src/families/deepseek_v41/metal/early_picks.zig
++++ b/zig/src/families/deepseek_v41/metal/early_picks.zig
+@@ -38,15 +38,17 @@ pub const Row = extern struct {
+ /// Per-slot accept descriptor for `tf_dsv41_early_accept_multi` (matches early_filtered.metal TfEarlySlot).
+ pub const Slot = extern struct {
+     r0: u32 = 0,
++    ir0: u32 = 0,
+     n: u32 = 0,
+     block: u32 = 0,
+     skew: u32 = 0,
++    pad: u32 = 0,
+     pos_lo: u32 = 0,
+     pos_hi: u32 = 0,
+ };
+ 
+ comptime {
+-    if (@sizeOf(Row) != 32 or @sizeOf(Slot) != 24) @compileError("TfEarlyRow / TfEarlySlot layout mismatch");
++    if (@sizeOf(Row) != 32 or @sizeOf(Slot) != 32) @compileError("TfEarlyRow / TfEarlySlot layout mismatch");
+ }
+ 
+ pub const Picks = struct {
 diff --git a/zig/src/families/deepseek_v41/metal/engram_safetensors.zig b/zig/src/families/deepseek_v41/metal/engram_safetensors.zig
-index 8796cdf961..d3e9635e5a 100644
+index 8796cdf961..601a456268 100644
 --- a/zig/src/families/deepseek_v41/metal/engram_safetensors.zig
 +++ b/zig/src/families/deepseek_v41/metal/engram_safetensors.zig
-@@ -42,6 +42,7 @@ const ScanJob = struct {
+@@ -2,6 +2,8 @@
+ const std = @import("std");
+ const c = std.c;
+ const host = @import("dsv41");
++
++extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
+ const eio = @import("w12a_engram_io.zig");
+ const layers_ = @import("engram_safetensors_layers.zig");
+ 
+@@ -42,6 +44,7 @@ const ScanJob = struct {
      dim: usize,
      idx: []const i64,
      out: []u16,
@@ -3679,7 +4408,7 @@ index 8796cdf961..d3e9635e5a 100644
      slices: [max_scan_slices + 1]usize = @splat(0),
      next_slice: usize = 0,
      num_slices: usize = 0,
-@@ -154,7 +155,7 @@ pub const SafetensorsRows = struct {
+@@ -154,7 +157,7 @@ pub const SafetensorsRows = struct {
              .urg_rings = urg_rings,
          };
          const cpus = std.Thread.getCpuCount() catch 4;
@@ -3688,7 +4417,7 @@ index 8796cdf961..d3e9635e5a 100644
          for (0..want) |i| {
              if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{self})) |th| {
                  self.workers[i] = th;
-@@ -168,6 +169,15 @@ pub const SafetensorsRows = struct {
+@@ -168,6 +171,15 @@ pub const SafetensorsRows = struct {
          return li < self.layers.len and self.layers[li].pinned.len > 0;
      }
  
@@ -3704,7 +4433,7 @@ index 8796cdf961..d3e9635e5a 100644
      pub fn cacheSlots(self: *const SafetensorsRows) usize {
          for (self.layers) |lr| if (lr.pinned.len == 0) return @as(usize, 1) << lr.cache_bits;
          return 0;
-@@ -273,7 +283,8 @@ pub const SafetensorsRows = struct {
+@@ -273,7 +285,8 @@ pub const SafetensorsRows = struct {
          }
          if (best_li) |li| {
              const rg = &self.urg_rings[li];
@@ -3714,7 +4443,7 @@ index 8796cdf961..d3e9635e5a 100644
              return .{ .li = @intCast(li), .n = popRingLocked(rg, &self.q_total, want, out), .urgent = true };
          }
          best_seq = std.math.maxInt(u64);
-@@ -287,7 +298,8 @@ pub const SafetensorsRows = struct {
+@@ -287,7 +300,8 @@ pub const SafetensorsRows = struct {
          }
          const li = best_li orelse return null;
          const rg = &self.pref_rings[li];
@@ -3724,7 +4453,7 @@ index 8796cdf961..d3e9635e5a 100644
          const n = popRingLocked(rg, &self.q_total, want, out);
          self.pref_active[li] += 1;
          return .{ .li = @intCast(li), .n = n, .urgent = false };
-@@ -307,6 +319,21 @@ pub const SafetensorsRows = struct {
+@@ -307,6 +321,21 @@ pub const SafetensorsRows = struct {
          const dim = st.dim;
          const s0 = st.slices[si];
          const s1 = st.slices[si + 1];
@@ -3746,7 +4475,15 @@ index 8796cdf961..d3e9635e5a 100644
          @memset(self.miss_bits[s0 >> 6 .. (s1 + 63) >> 6], 0);
          var hits: u64 = 0;
          var misses: u64 = 0;
-@@ -393,7 +420,9 @@ pub const SafetensorsRows = struct {
+@@ -331,6 +360,7 @@ pub const SafetensorsRows = struct {
+     }
+ 
+     fn workerMain(self: *SafetensorsRows) void {
++        _ = pthread_set_qos_class_self_np(0x21, 0);
+         while (true) {
+             _ = c.pthread_mutex_lock(&self.q_mutex);
+             while (!self.stop and !self.hasWorkLocked()) {
+@@ -393,7 +423,9 @@ pub const SafetensorsRows = struct {
              const rg = &self.urg_rings[li];
              if (rg.count > 0) {
                  var batch: [pop_batch]Job = undefined;
@@ -3757,7 +4494,7 @@ index 8796cdf961..d3e9635e5a 100644
                  _ = c.pthread_mutex_unlock(&self.q_mutex);
                  self.executeBatch(batch[0..n]);
                  _ = c.pthread_mutex_lock(&self.q_mutex);
-@@ -444,7 +473,16 @@ pub const SafetensorsRows = struct {
+@@ -444,7 +476,16 @@ pub const SafetensorsRows = struct {
          if (li >= self.layers.len) return error.BadEngramRows;
          const lr = &self.layers[li];
          for (idx) |raw_id| if (raw_id < 0 or @as(u64, @intCast(raw_id)) >= lr.num_rows) return error.EngramRowOutsideShard;
@@ -3775,7 +4512,7 @@ index 8796cdf961..d3e9635e5a 100644
          _ = c.pthread_mutex_lock(&self.issue_mutex);
          defer _ = c.pthread_mutex_unlock(&self.issue_mutex);
          lr.issue_gen +%= 1;
-@@ -472,18 +510,30 @@ pub const SafetensorsRows = struct {
+@@ -472,18 +513,30 @@ pub const SafetensorsRows = struct {
          }
      }
  
@@ -3811,7 +4548,7 @@ index 8796cdf961..d3e9635e5a 100644
          while (st.next_slice < st.num_slices) {
              const si = st.next_slice;
              st.next_slice += 1;
-@@ -493,6 +543,7 @@ pub const SafetensorsRows = struct {
+@@ -493,6 +546,7 @@ pub const SafetensorsRows = struct {
          }
          while (st.inflight > 0) _ = c.pthread_cond_wait(&self.scan_cond, &self.q_mutex);
          self.scan = null;
@@ -3819,7 +4556,7 @@ index 8796cdf961..d3e9635e5a 100644
          _ = c.pthread_mutex_unlock(&self.q_mutex);
          var tot = [2]u64{ 0, 0 };
          for (0..ns) |i| {
-@@ -502,6 +553,10 @@ pub const SafetensorsRows = struct {
+@@ -502,6 +556,10 @@ pub const SafetensorsRows = struct {
          return tot;
      }
  
@@ -3830,7 +4567,7 @@ index 8796cdf961..d3e9635e5a 100644
      pub fn rows(self: *SafetensorsRows, li: usize, idx: []const i64, dim: usize, out: []u16) !void {
          if (li >= self.layers.len or dim == 0 or dim > er.values or dim % 32 != 0) return error.BadEngramRows;
          if (out.len != (std.math.mul(usize, idx.len, dim) catch return error.BadEngramRows)) return error.BadEngramRows;
-@@ -509,7 +564,7 @@ pub const SafetensorsRows = struct {
+@@ -509,7 +567,7 @@ pub const SafetensorsRows = struct {
          for (idx) |raw_id| if (raw_id < 0 or @as(u64, @intCast(raw_id)) >= lr.num_rows) return error.EngramRowOutsideShard;
          if (idx.len == 0) return;
          if (lr.pinned.len > 0) {
@@ -3876,7 +4613,7 @@ index 173a26dc71..bfc35c4f3a 100644
      try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, moe, "pipelines.xdec.encodeUp("));
      try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, moe, "ex.upCoded("));
 diff --git a/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig b/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
-index 6daafa9ef9..b309a618a6 100644
+index 6daafa9ef9..144d8995fc 100644
 --- a/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
 +++ b/zig/src/families/deepseek_v41/metal/experts_mxfp4_dec.zig
 @@ -1,4 +1,4 @@
@@ -3885,7 +4622,14 @@ index 6daafa9ef9..b309a618a6 100644
  const std = @import("std");
  const mtl = @import("metal");
  const sources = @import("kernel_sources");
-@@ -16,10 +16,14 @@ pub fn available(device: mtl.Device) bool {
+@@ -10,16 +10,20 @@ pub const Call = ex.Call;
+ pub const gemv_threads: u32 = 256;
+ pub const nax_threads: u32 = 128;
+ 
+-const XdecArgs = extern struct { K: u32, N: u32, topk: u32, rows_max: u32, limit: f32 };
++const XdecArgs = extern struct { K: u32, N: u32, topk: u32, rows_max: u32, limit: f32, slot_bucket: u32 = 0 };
+ 
+ pub fn available(device: mtl.Device) bool {
      return device.tensorUnits() and mtl.objc.osVersion().major >= 26;
  }
  
@@ -3967,6 +4711,79 @@ index 6daafa9ef9..b309a618a6 100644
      e.setBuffer(act.buf, act.off, 0);
      e.setBuffer(table.buf, table.off, 1);
      e.setBuffer(r.slots.buf, r.slots.off, 2);
+@@ -94,6 +114,72 @@ pub fn encodeDown(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: R
+     }
+ }
+ 
++/// Indirect 4-bucket up: count==1 -> r1 (2x unrolled), 2..4 -> r2/r4, 5..6 -> r6 (1-pass SIMT), >=7 -> Metal 4 NAX.
++pub fn encodeUpIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, x_hq2: Ref, table: Ref, r: Route, act: Ref, c: Call, limit: f32) void {
++    std.debug.assert(eligible(c));
++    e.setBuffer(x_hq2.buf, x_hq2.off, 0);
++    e.setBuffer(table.buf, table.off, 1);
++    e.setBuffer(r.slots.buf, r.slots.off, 2);
++    e.setBuffer(r.nslots.buf, r.nslots.off, 3);
++    e.setBuffer(r.pairs.buf, r.pairs.off, 4);
++    e.setBuffer(r.weights.buf, r.weights.off, 5);
++    e.setBuffer(act.buf, act.off, 6);
++    var args = XdecArgs{ .K = c.k, .N = c.n, .topk = c.topk, .rows_max = c.rows, .limit = limit, .slot_bucket = 1 };
++    e.setPipeline(p.up_tiers[0]);
++    e.setValue(args, 7);
++    e.dispatchIndirect(r.nslots.buf, r.nslots.off + 32, mtl.Size.of(gemv_threads, 1, 1));
++    if (c.rows >= 2) {
++        args.slot_bucket = 2;
++        e.setPipeline(p.up_tiers[if (c.rows == 2) 1 else 2]);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 48, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 5) {
++        args.slot_bucket = 3;
++        e.setPipeline(p.up_tiers[3]);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 64, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 7) {
++        args.slot_bucket = 4;
++        e.setPipeline(p.up_nax);
++        e.setValue(args, 7);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 80, mtl.Size.of(nax_threads, 1, 1));
++    }
++}
++
++/// Indirect 4-bucket down: count==1 -> r1 (2x unrolled), 2..4 -> r2/r4, 5..6 -> r6 (1-pass SIMT), >=7 -> Metal 4 NAX.
++pub fn encodeDownIndirect(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, table: Ref, r: Route, out: Ref, c: Call) void {
++    std.debug.assert(eligible(c));
++    e.setBuffer(act.buf, act.off, 0);
++    e.setBuffer(table.buf, table.off, 1);
++    e.setBuffer(r.slots.buf, r.slots.off, 2);
++    e.setBuffer(r.nslots.buf, r.nslots.off, 3);
++    e.setBuffer(out.buf, out.off, 4);
++    var args = XdecArgs{ .K = c.n, .N = c.k, .topk = c.topk, .rows_max = c.rows, .limit = 0, .slot_bucket = 1 };
++    e.setPipeline(p.down_tiers[0]);
++    e.setValue(args, 5);
++    e.dispatchIndirect(r.nslots.buf, r.nslots.off + 96, mtl.Size.of(gemv_threads, 1, 1));
++    if (c.rows >= 2) {
++        args.slot_bucket = 2;
++        e.setPipeline(p.down_tiers[if (c.rows == 2) 1 else 2]);
++        e.setValue(args, 5);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 112, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 5) {
++        args.slot_bucket = 3;
++        e.setPipeline(p.down_tiers[3]);
++        e.setValue(args, 5);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 128, mtl.Size.of(gemv_threads, 1, 1));
++    }
++    if (c.rows >= 7) {
++        args.slot_bucket = 4;
++        e.setPipeline(p.down_nax);
++        e.setValue(args, 5);
++        e.dispatchIndirect(r.nslots.buf, r.nslots.off + 144, mtl.Size.of(nax_threads, 1, 1));
++    }
++}
++
+ test "xdec shape guard requires 64-aligned expert width" {
+     try check(.{ .rows = 16, .k = 5120, .n = 2048, .experts = 384, .topk = 6 });
+     try check(.{ .rows = 1, .k = 5120, .n = 2304, .experts = 384, .topk = 6 });
 diff --git a/zig/src/families/deepseek_v41/metal/forward.zig b/zig/src/families/deepseek_v41/metal/forward.zig
 index 445060a089..06a0fd611a 100644
 --- a/zig/src/families/deepseek_v41/metal/forward.zig
@@ -4125,10 +4942,10 @@ index 445060a089..06a0fd611a 100644
  
  test "a round's command buffers: one layer, then four even parts of the rest" {
 diff --git a/zig/src/families/deepseek_v41/metal/glue.zig b/zig/src/families/deepseek_v41/metal/glue.zig
-index cd54871ee8..45b93d2bb7 100644
+index cd54871ee8..6893577ee9 100644
 --- a/zig/src/families/deepseek_v41/metal/glue.zig
 +++ b/zig/src/families/deepseek_v41/metal/glue.zig
-@@ -172,12 +172,31 @@ pub fn gatePlan(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Re
+@@ -172,12 +172,46 @@ pub fn gatePlan(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Re
  /// Rows per threadgroup row-slice (`ga.rows_group`) and slice count for `tf_dsv41_route_gate_plan_256`.
  pub fn gatePlan256Split(rows: u32) struct { per: u32, row_groups: u32 } {
      std.debug.assert(rows > 0 and rows <= 64);
@@ -4144,16 +4961,31 @@ index cd54871ee8..45b93d2bb7 100644
 +    return gatePlan256(pipe, e, r, plan, x, gate, sync, rows, k, experts, topk, scale);
 +}
 +
-+/// 4 experts/TG (2 SGs/expert, 96 TGs for E=384, row_groups=1 for rows<=8 so gate_w is read once) when TF_DSV41_TOPP_ON=1.
-+pub fn gatePlanTurboFast(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32) void {
-+    std.debug.assert(rows > 0 and rows <= 64 and experts <= 512);
++/// Like `gatePlanTurbo` with 3-bucket indirect xdec dispatch args packed into `plan[1]` (`gx_up`, `gx_dn` > 0).
++pub fn gatePlanTurboInd(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, gx_up: u32, gx_dn: u32) void {
++    std.debug.assert(rows > 0 and rows <= 64 and experts <= 512 and gx_up < 4096 and gx_dn < 4096);
 +    e.setPipeline(pipe);
 +    bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
 +    e.setValue(extern struct { rows: i32, topk: i32, scale: f32, eps: f32 }{ .rows = @intCast(rows), .topk = @intCast(topk), .scale = scale, .eps = 1e-20 }, 4);
 +    for ([_]Ref{ r.picks, r.weights, plan[0], plan[1], plan[2], plan[3], x, gate }, 5..) |b, i| e.setBuffer(b.buf, b.off, i);
-+    const per: u32 = if (rows <= 8) rows else 8;
++    const split = gatePlan256Split(rows);
++    const packed_rg: u32 = (split.per & 0xFF) | ((gx_up & 0xFFF) << 8) | ((gx_dn & 0xFFF) << 20);
++    e.setValue([2]u32{ k, packed_rg }, 13);
++    e.setBuffer(sync.buf, sync.off, 14);
++    e.dispatchGroups(mtl.Size.of((experts + 7) / 8 * split.row_groups, 1, 1), mtl.Size.of(256, 1, 1));
++}
++
++/// 4 experts/TG (2 SGs/expert, 96 TGs for E=384, single-pass gate_w) with optional 3-bucket indirect xdec dispatch args.
++pub fn gatePlanTurboFast(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, gx_up: u32, gx_dn: u32) void {
++    std.debug.assert(rows > 0 and rows <= 64 and experts <= 512 and gx_up < 4096 and gx_dn < 4096);
++    e.setPipeline(pipe);
++    bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
++    e.setValue(extern struct { rows: i32, topk: i32, scale: f32, eps: f32 }{ .rows = @intCast(rows), .topk = @intCast(topk), .scale = scale, .eps = 1e-20 }, 4);
++    for ([_]Ref{ r.picks, r.weights, plan[0], plan[1], plan[2], plan[3], x, gate }, 5..) |b, i| e.setBuffer(b.buf, b.off, i);
++    const per: u32 = rows;
 +    const row_groups = (rows + per - 1) / per;
-+    e.setValue([2]u32{ k, per }, 13);
++    const packed_rg: u32 = (per & 0xFF) | ((gx_up & 0xFFF) << 8) | ((gx_dn & 0xFFF) << 20);
++    e.setValue([2]u32{ k, packed_rg }, 13);
 +    e.setBuffer(sync.buf, sync.off, 14);
 +    e.dispatchGroups(mtl.Size.of((experts + 3) / 4 * row_groups, 1, 1), mtl.Size.of(256, 1, 1));
 +}
@@ -4196,13 +5028,14 @@ index a3c43e45d7..062f030a55 100644
  fn top512(x: *const Ctx, e: mtl.ComputeEncoder, scores: Ref, vis: Ref, sel: Ref, bounds: Ref, rows: u32, width: u32, most: u32) void {
      if (most <= tb.long) return g.topk512(x.p.topk512, e, scores, vis, sel, rows, width);
 diff --git a/zig/src/families/deepseek_v41/metal/launch_rows.zig b/zig/src/families/deepseek_v41/metal/launch_rows.zig
-index cb7a8c04ca..18ce8c7a09 100644
+index cb7a8c04ca..90f0f7f5da 100644
 --- a/zig/src/families/deepseek_v41/metal/launch_rows.zig
 +++ b/zig/src/families/deepseek_v41/metal/launch_rows.zig
 @@ -1,2 +1,2 @@
- //! Rows a decode launch carries at most (the row kernels' widest tier), importable without every pipeline.
+-//! Rows a decode launch carries at most (the row kernels' widest tier), importable without every pipeline.
 -pub const max_rows = 16;
-+pub const max_rows = 32;
++//! Rows a decode launch carries at most (64 rows: up to 8 concurrent full-block streams), importable without every pipeline.
++pub const max_rows = 64;
 diff --git a/zig/src/families/deepseek_v41/metal/layer.zig b/zig/src/families/deepseek_v41/metal/layer.zig
 index 6cdef42b0e..140bdaffd4 100644
 --- a/zig/src/families/deepseek_v41/metal/layer.zig
@@ -4217,7 +5050,7 @@ index 6cdef42b0e..140bdaffd4 100644
  
  /// Emits only the hc_mix partial sums so they ride concurrently with attention's first projection wave.
 diff --git a/zig/src/families/deepseek_v41/metal/markov.zig b/zig/src/families/deepseek_v41/metal/markov.zig
-index 68dbee6394..a73b2af969 100644
+index 68dbee6394..a4d0ced8b6 100644
 --- a/zig/src/families/deepseek_v41/metal/markov.zig
 +++ b/zig/src/families/deepseek_v41/metal/markov.zig
 @@ -39,6 +39,7 @@ const Args = extern struct { vocab: u32, rows: u32, step: u32, parts: u32, dim:
@@ -4339,7 +5172,7 @@ index 68dbee6394..a73b2af969 100644
      e.dispatchGroups(mtl.Size.of(asks * rows, 1, 1), mtl.Size.of(1024, 1, 1));
      if (select) encodeTopKPart(p, e, o, logits, sa);
 -    const use_nax = asks >= 2 and p.z_nax != null;
-+    const use_i8 = t.w2_i8 != null and p.z_i8 != null and asks <= 8;
++    const use_i8 = t.w2_i8 != null and p.z_i8 != null and asks <= 4;
 +    const use_nax = !use_i8 and asks >= 2 and p.z_nax != null;
      const y_groups = if (use_nax) (asks + 15) / 16 else (asks + 3) / 4;
      const tg_z: usize = if (use_nax) 128 else 32 * simdgroups;
@@ -4372,7 +5205,7 @@ index 8281539275..820de5664e 100644
          var weights_bytes: u64 = 0;
          for (bufs.items) |b| weights_bytes += @as(u64, b.length());
 diff --git a/zig/src/families/deepseek_v41/metal/moe.zig b/zig/src/families/deepseek_v41/metal/moe.zig
-index dd813e3caf..35a931b25f 100644
+index dd813e3caf..733d8b3656 100644
 --- a/zig/src/families/deepseek_v41/metal/moe.zig
 +++ b/zig/src/families/deepseek_v41/metal/moe.zig
 @@ -12,7 +12,7 @@ const f = pipelines.fused;
@@ -4401,7 +5234,7 @@ index dd813e3caf..35a931b25f 100644
          return encodeFused(x, e, w, separate, j, fin, next);
      }
      if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
-@@ -46,19 +47,29 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
+@@ -46,19 +47,35 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
      const gp = &x.p.glue;
      const R = x.rows;
      const call: ex.Call = .{ .rows = R, .k = c.hidden, .n = c.expert_width, .experts = sh.experts, .topk = sh.topk };
@@ -4414,10 +5247,16 @@ index dd813e3caf..35a931b25f 100644
      if (sh.plan) |pp| {
          // the gate's logits, route and plan in one launch beside the shared FP8 w1 and w3 and act_quant(x)
 -        if (sh.plan_256 != null and sh.experts <= 512 and R <= 64) {
++        var xdec_ind = false;
 +        if (sh.plan_turbo) |pt| {
 +            if (sh.experts <= 512 and R <= 64) {
++                xdec_ind = use_xdec and R >= 3;
++                const gx_up: u32 = if (xdec_ind) call.n / 32 else 0;
++                const gx_dn: u32 = if (xdec_ind) call.k / 32 else 0;
 +                if (x.p.gate_plan_turbo_anchor != null and sh.experts == c.experts) {
-+                    g.gatePlanTurboFast(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
++                    g.gatePlanTurboFast(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale, gx_up, gx_dn);
++                } else if (xdec_ind) {
++                    g.gatePlanTurboInd(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale, gx_up, gx_dn);
 +                } else {
 +                    g.gatePlanTurbo(pt, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
 +                }
@@ -4434,6 +5273,28 @@ index dd813e3caf..35a931b25f 100644
          if (!use_xdec) ex.quant(&x.p.experts, e, cv(ex.Ref, s.hn2), cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), call);
          e.barrier();
          // gate/up (the route weight inside) beside the shared SwiGLU and the hc mixes; then down beside the shared w2
+@@ -67,10 +84,17 @@ pub fn encodeFused(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer
+         ex.use(e, w.backing());
+         if (use_xdec) {
+             const xd = &x.p.xdec.?;
+-            pipelines.xdec.encodeUp(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
+-            e.barrier();
+-            try sharedDown(x, e, w, s.sactq);
+-            pipelines.xdec.encodeDown(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
++            if (xdec_ind) {
++                pipelines.xdec.encodeUpIndirect(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
++                e.barrier();
++                try sharedDown(x, e, w, s.sactq);
++                pipelines.xdec.encodeDownIndirect(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
++            } else {
++                pipelines.xdec.encodeUp(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
++                e.barrier();
++                try sharedDown(x, e, w, s.sactq);
++                pipelines.xdec.encodeDown(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
++            }
+             e.barrier();
+         } else {
+             ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
 diff --git a/zig/src/families/deepseek_v41/metal/mv_nax.zig b/zig/src/families/deepseek_v41/metal/mv_nax.zig
 new file mode 100644
 index 0000000000..7dc9e92adb
@@ -4697,10 +5558,20 @@ index 0000000000..e57328e23c
 +    try std.testing.expectEqual(@as(usize, 1), formOf(1280, 1).fi);
 +}
 diff --git a/zig/src/families/deepseek_v41/metal/pass.zig b/zig/src/families/deepseek_v41/metal/pass.zig
-index 091356827a..2c26639cae 100644
+index 091356827a..0125765938 100644
 --- a/zig/src/families/deepseek_v41/metal/pass.zig
 +++ b/zig/src/families/deepseek_v41/metal/pass.zig
-@@ -37,10 +37,10 @@ pub const Pass = struct {
+@@ -22,6 +22,9 @@ pub const Pass = struct {
+     begun: Begun = .none,
+     asks: [iface.max_slots]dspark.Ask = undefined,
+     n_asks: usize = 0,
++    pending_ingests: [dspark.Pass.max_batch_ingests]dspark.IngestItem = undefined,
++    n_pending_ingests: usize = 0,
++    pending_ingest_rows: u32 = 0,
+ 
+     pub fn pass(p: *Pass) iface.Pass {
+         return .{ .ptr = p, .vtable = &.{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect, .arm = arm } };
+@@ -37,15 +40,16 @@ pub const Pass = struct {
      }
  
      /// Right after a window: each slot's next passes wide or narrow by its rows, then the chain behind it.
@@ -4713,6 +5584,90 @@ index 091356827a..2c26639cae 100644
      }
  
      /// Every queued drafter buffer done and settled (before the target writes what one of them reads).
+     fn drain(ctx: *anyopaque) anyerror!void {
+         const p = self(ctx);
++        try p.flushIngests();
+         if (p.early) |e| try e.drain();
+         try p.x.settle();
+     }
+@@ -55,12 +59,48 @@ pub const Pass = struct {
+         if (p.early) |e| try e.drain();
+     }
+ 
++    fn flushIngests(p: *Pass) !void {
++        if (p.n_pending_ingests == 0) return;
++        const n = p.n_pending_ingests;
++        p.n_pending_ingests = 0;
++        p.pending_ingest_rows = 0;
++        try p.chainDone();
++        try p.x.ingestBatchQueued(p.pending_ingests[0..n]);
++    }
++
+     fn ingest(ptr: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rows: []const u32) anyerror!void {
+         const p = self(ptr);
+         if (rows.len == 0) return;
+         const at = p.t.bufferOf(taps.address) orelse return error.UnknownTaps;
+         p.ingests += 1;
+         if (p.early) |e| if (e.covers(slot, start, at.buf, at.off, rows)) return;
++        var contig = true;
++        for (rows, 0..) |r, i| if (r != rows[0] + @as(u32, @intCast(i))) {
++            contig = false;
++            break;
++        };
++        const rlen: u32 = @intCast(@min(rows.len, p.x.c.window));
++        if (contig and rows.len <= p.x.ib.cap) {
++            var dup_slot = false;
++            for (p.pending_ingests[0..p.n_pending_ingests]) |it| if (it.slot == slot) {
++                dup_slot = true;
++                break;
++            };
++            if (dup_slot or p.n_pending_ingests >= p.pending_ingests.len or p.pending_ingest_rows + rlen > p.x.ib.cap) {
++                try p.flushIngests();
++            }
++            p.pending_ingests[p.n_pending_ingests] = .{
++                .slot = slot,
++                .start = start,
++                .taps = .{ .buf = at.buf, .off = at.off, .rows = taps.rows },
++                .first_row = rows[0],
++                .count = @intCast(rows.len),
++            };
++            p.n_pending_ingests += 1;
++            p.pending_ingest_rows += rlen;
++            return;
++        }
++        try p.flushIngests();
+         try p.chainDone();
+         // left queued: the target drains the drafter before it writes any taps again (Behind.drain)
+         try p.x.ingestQueued(slot, start, .{ .buf = at.buf, .off = at.off, .rows = taps.rows }, rows);
+@@ -80,6 +120,7 @@ pub const Pass = struct {
+         if (p.begun != .none) return error.PassBegun;
+         var ys: [iface.max_slots]dspark.Proposal = undefined;
+         try p.convert(asks, out, &ys);
++        try p.flushIngests();
+         try p.chainDone();
+         p.passes += 1;
+         try p.x.propose(p.asks[0..asks.len], ys[0..asks.len]);
+@@ -93,10 +134,19 @@ pub const Pass = struct {
+         for (asks, p.asks[0..asks.len]) |a, *x| x.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .params = a.params };
+         p.n_asks = asks.len;
+         p.passes += 1;
+-        if (p.early) |e| if (e.begin(asks)) {
++        var ask_pending = false;
++        for (asks) |a| {
++            for (p.pending_ingests[0..p.n_pending_ingests]) |it| if (it.slot == a.slot) {
++                ask_pending = true;
++                break;
++            };
++            if (ask_pending) break;
++        }
++        if (!ask_pending) if (p.early) |e| if (e.begin(asks)) {
+             p.begun = .chain;
+             return;
+         };
++        try p.flushIngests();
+         try p.chainDone();
+         p.begun = if (try p.x.begin(p.asks[0..asks.len])) .queued else .later;
+     }
 diff --git a/zig/src/families/deepseek_v41/metal/pipelines.zig b/zig/src/families/deepseek_v41/metal/pipelines.zig
 index 4ae2536e09..324331ecaa 100644
 --- a/zig/src/families/deepseek_v41/metal/pipelines.zig
@@ -4972,11 +5927,34 @@ index 7d28945f62..b19c985bb5 100644
  const row_buckets = [_][]const u8{ "1", "2", "3-4", "5-8", "9-16" };
  
  /// A GPU span in seconds as ns; zero for a negative or non-finite span, and capped so the cast cannot trap.
+diff --git a/zig/src/families/deepseek_v41/metal/scratch.zig b/zig/src/families/deepseek_v41/metal/scratch.zig
+index f9c9004e2f..3fc509e0de 100644
+--- a/zig/src/families/deepseek_v41/metal/scratch.zig
++++ b/zig/src/families/deepseek_v41/metal/scratch.zig
+@@ -179,7 +179,7 @@ pub const Scratch = struct {
+         s.logits = L.take(s, &off, R * @as(usize, c.experts) * 4);
+         inline for (.{ "picks", "wts", "ones" }) |f| @field(s, f) = L.take(s, &off, P * 4);
+         s.image = L.take(s, &off, R);
+-        for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
++        for (&s.plan, [4]usize{ 12 * P, 256, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
+         s.xq = L.take(s, &off, R * H * 2);
+         s.xqs = L.take(s, &off, R * H / 8);
+         s.act = L.take(s, &off, P * W * 2);
 diff --git a/zig/src/families/deepseek_v41/metal/serve.zig b/zig/src/families/deepseek_v41/metal/serve.zig
-index e2302c5cf4..83d467cc94 100644
+index e2302c5cf4..b6d1ceddf2 100644
 --- a/zig/src/families/deepseek_v41/metal/serve.zig
 +++ b/zig/src/families/deepseek_v41/metal/serve.zig
-@@ -146,6 +146,7 @@ pub const Metal = struct {
+@@ -21,6 +21,9 @@ const iface = host.iface;
+ const api = host.api;
+ const Allocator = std.mem.Allocator;
+ 
++extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
++const qos_user_interactive: u32 = 0x21;
++
+ /// The parts a served model borrows; `owner` (boot.zig's model, or a test's rig) is closed after them.
+ pub const Parts = struct {
+     env: target_.Env,
+@@ -146,6 +149,7 @@ pub const Metal = struct {
              m.t.behind = m.ad.behind();
              m.dp.?.prof = m.rp;
          };
@@ -4984,7 +5962,15 @@ index e2302c5cf4..83d467cc94 100644
          try m.holdWarm();
          m.logBudget() catch |err| std.log.warn("dsv41 budget: {t}", .{err});
          return m;
-@@ -194,6 +195,10 @@ pub const Metal = struct {
+@@ -183,6 +187,7 @@ pub const Metal = struct {
+             .pass = passFn,
+             .draft_kv = if (m.dp) |d| .{ .bytes = d.rings.len * d.rings[0].length(), .dtype = .bf16, .scope = .rank } else null,
+             .calibrate = calibrate,
++            .on_thread = .{ .ctx = m, .run = initThread },
+             .spec_default = m.early != null,
+             .spec_nucleus_default = m.early != null,
+             .hybrid_default = m.dp != null and m.parts.env.c.format != .exl3 and m.parts.front == null,
+@@ -194,6 +199,10 @@ pub const Metal = struct {
              .calib_id = m.opt.identity,
              .calib = knobs(),
              .default_costs = if (m.parts.env.c.format == .exl3) host.costs.exl3MetalDefaults else null,
@@ -4995,6 +5981,17 @@ index e2302c5cf4..83d467cc94 100644
              .steps = m.opt.steps,
              .decode_share = m.opt.decode_share,
              .prompt_cache = keptStates(m.parts.env.c, m.t.cache.on()),
+@@ -241,6 +250,10 @@ pub const Metal = struct {
+         return @ptrCast(@alignCast(ctx));
+     }
+ 
++    fn initThread(_: *anyopaque) anyerror!void {
++        _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
++    }
++
+     fn targetFn(ctx: *anyopaque) iface.Target {
+         return self(ctx).t.target();
+     }
 diff --git a/zig/src/families/deepseek_v41/metal/target.zig b/zig/src/families/deepseek_v41/metal/target.zig
 index cf34e2f280..e4584e7981 100644
 --- a/zig/src/families/deepseek_v41/metal/target.zig
@@ -7090,10 +8087,10 @@ index 00d62f3cb1..b53c20f002 100644
                  try n.walk(a, ft, &@field(v, fname), try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, fname }));
              },
 diff --git a/zig/tests/dsv41_metal/turbo_bytes_test.zig b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-index 0240cc601d..56b83d72f5 100644
+index 0240cc601d..c25e7af209 100644
 --- a/zig/tests/dsv41_metal/turbo_bytes_test.zig
 +++ b/zig/tests/dsv41_metal/turbo_bytes_test.zig
-@@ -469,3 +469,217 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
+@@ -469,3 +469,287 @@ test "dsv41 turbo bytes: the prompt's act_quant, in-place RoPE and joined hc_pos
      }
      try std.testing.expectEqual(@as(usize, 0), b.bad);
  }
@@ -7248,6 +8245,76 @@ index 0240cc601d..56b83d72f5 100644
 +        b.same("route_turbo picks", rows, 6 * 2, pk);
 +        b.same("route_turbo weights", rows, 6 * 2, wt);
 +    }
++    // 3b. Indirect 4-bucket route_turbo + encodeUpIndirect / encodeDownIndirect 0-ULP parity across all 4 buckets (1, 2..4, 5..6, >=7)
++    for ([_]u32{ 1, 2, 4, 6, 17, 48, 64 }) |rows| {
++        const npairs = rows * tk;
++        const x = try b.bf16(rows * k);
++        const gw = try b.bf16(384 * k);
++        const bias = try b.f32s(384);
++        // Bias a few experts so rows>=17 exercises count==1, 2..4, 5..6, 7..16, and >16 (r32 down NAX) simultaneously.
++        if (rows >= 17) {
++            const bs = bias.buf.slice(f32, 384);
++            bs[0] += 4.0;
++            bs[1] += 3.0;
++            bs[2] += 2.0;
++        }
++        const img = try b.raw(rows);
++        @memset(img.buf.slice(u8, rows), 0);
++        const sync = try b.raw(16);
++        @memset(sync.buf.slice(u8, 16), 0);
++        const pk = try b.pair(npairs * 4);
++        const wt = try b.pair(npairs * 4);
++        const pl0 = [4]Ref{ try b.raw(12 * npairs), try b.raw(256), try b.raw(4 * npairs), try b.raw(4 * npairs) };
++        const pl1 = [4]Ref{ try b.raw(12 * npairs), try b.raw(256), try b.raw(4 * npairs), try b.raw(4 * npairs) };
++        const wbuf384 = try b.raw(ex_n * per_ex);
++        @memcpy(wbuf384.buf.slice(u8, ex_n * per_ex), wbuf.buf.slice(u8, ex_n * per_ex));
++        const tab384 = try b.raw(384 * @sizeOf(pl.experts.ExpertPtrs));
++        const ba = wbuf384.buf.gpuAddress();
++        for (tab384.buf.slice(pl.experts.ExpertPtrs, 384), 0..) |*ep, ei| {
++            const a0 = ba + (ei % ex_n) * per_ex;
++            ep.* = .{ .w1p = a0, .w1s = a0 + n * (k / 2), .w3p = a0 + n * (k / 2 + k / 32), .w3s = a0 + n * (k + k / 32), .w2p = a0 + 2 * n * (k / 2 + k / 32), .w2s = a0 + 2 * n * (k / 2 + k / 32) + k * (n / 2) };
++        }
++        const act = try b.pair(npairs * n * 2);
++        const dn = try b.pair(npairs * k * 2);
++        const rt0: pl.experts.Route = .{ .ids = cv(pl.experts.Ref, pk[0]), .weights = cv(pl.experts.Ref, wt[0]), .slots = cv(pl.experts.Ref, pl0[0]), .nslots = cv(pl.experts.Ref, pl0[1]), .pairs = cv(pl.experts.Ref, pl0[2]), .where = cv(pl.experts.Ref, pl0[3]) };
++        const rt1: pl.experts.Route = .{ .ids = cv(pl.experts.Ref, pk[1]), .weights = cv(pl.experts.Ref, wt[1]), .slots = cv(pl.experts.Ref, pl1[0]), .nslots = cv(pl.experts.Ref, pl1[1]), .pairs = cv(pl.experts.Ref, pl1[2]), .where = cv(pl.experts.Ref, pl1[3]) };
++        const cl: pl.experts.Call = .{ .rows = rows, .k = k, .n = n, .experts = 384, .topk = tk };
++        const s = b.open();
++        pl.experts.use(s.e, &.{wbuf384.buf});
++        pl.glue.gatePlanTurbo(pt, s.e, .{ .logits = try b.raw(rows * 384 * 4), .bias = bias, .bias_vl = bias, .image = img, .picks = pk[0], .weights = wt[0] }, pl0, x, gw, sync, rows, k, 384, tk, 1.5);
++        s.e.barrier();
++        pl.glue.gatePlanTurboInd(pt, s.e, .{ .logits = try b.raw(rows * 384 * 4), .bias = bias, .bias_vl = bias, .image = img, .picks = pk[1], .weights = wt[1] }, pl1, x, gw, sync, rows, k, 384, tk, 1.5, n / 32, k / 32);
++        s.e.barrier();
++        pl.xdec.encodeUp(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab384), rt0, cv(pl.experts.Ref, act[0]), cl, 7.0);
++        pl.xdec.encodeUpIndirect(xd, s.e, cv(pl.experts.Ref, x), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, act[1]), cl, 7.0);
++        s.e.barrier();
++        pl.xdec.encodeDown(xd, s.e, cv(pl.experts.Ref, act[0]), cv(pl.experts.Ref, tab384), rt0, cv(pl.experts.Ref, dn[0]), cl);
++        pl.xdec.encodeDownIndirect(xd, s.e, cv(pl.experts.Ref, act[1]), cv(pl.experts.Ref, tab384), rt1, cv(pl.experts.Ref, dn[1]), cl);
++        try Bench.close(s);
++        // Compare via each plan's `where[p]` mapping (atomic cursor ordering inside a shared expert slot may permute).
++        const w0 = pl0[3].buf.slice(u32, npairs);
++        const w1 = pl1[3].buf.slice(u32, npairs);
++        const a0b = act[0].buf.contents()[act[0].off..][0 .. npairs * n * 2];
++        const a1b = act[1].buf.contents()[act[1].off..][0 .. npairs * n * 2];
++        const d0b = dn[0].buf.contents()[dn[0].off..][0 .. npairs * k * 2];
++        const d1b = dn[1].buf.contents()[dn[1].off..][0 .. npairs * k * 2];
++        var bad_up: usize = 0;
++        var bad_dn: usize = 0;
++        for (0..npairs) |p_idx| {
++            const p0 = w0[p_idx];
++            const p1 = w1[p_idx];
++            if (!std.mem.eql(u8, a0b[p0 * n * 2 ..][0 .. n * 2], a1b[p1 * n * 2 ..][0 .. n * 2])) bad_up += 1;
++            if (!std.mem.eql(u8, d0b[p0 * k * 2 ..][0 .. k * 2], d1b[p1 * k * 2 ..][0 .. k * 2])) bad_dn += 1;
++        }
++        if (bad_up != 0) {
++            std.debug.print("       DIFFERS xdec indirect up rows={d}: {d} of {d} pairs\n", .{ rows, bad_up, npairs });
++            b.bad += 1;
++        }
++        if (bad_dn != 0) {
++            std.debug.print("       DIFFERS xdec indirect down rows={d}: {d} of {d} pairs\n", .{ rows, bad_dn, npairs });
++            b.bad += 1;
++        }
++    }
 +    if (try pl.mxfp4_nax_dec.Pipelines.load(b.device)) |mp_val| {
 +        var mp = mp_val;
 +        defer mp.deinit();
@@ -7262,10 +8329,10 @@ index 0240cc601d..56b83d72f5 100644
 +        for (w2_ref.buf.slice(u8, mn * (mk / 2))) |*byte| byte.* = b.rng.random().int(u8);
 +        for (s2_ref.buf.slice(u8, mn * (mk / 32))) |*byte| byte.* = @truncate(118 + (b.rng.random().int(u8) & 15));
 +        const fp = pl.fp8;
-+        const pos_buf = try b.raw(40 * 4);
-+        for (pos_buf.buf.slice(i32, 40), 0..) |*pv, i| pv.* = @intCast(i + 3);
-+        const cs_buf = try b.f32s(64 * 64);
-+        for ([_]u32{ 19, 24, 32, 37 }) |rows| {
++        const pos_buf = try b.raw(64 * 4);
++        for (pos_buf.buf.slice(i32, 64), 0..) |*pv, i| pv.* = @intCast(i + 3);
++        const cs_buf = try b.f32s(128 * 64);
++        for ([_]u32{ 19, 24, 32, 37, 48, 64 }) |rows| {
 +            const x = try b.bf16(rows * mk);
 +            const yf = try b.pair(rows * mn * 4);
 +            const yb = try b.pair(rows * mn * 2);
@@ -7276,7 +8343,7 @@ index 0240cc601d..56b83d72f5 100644
 +            const s = b.open();
 +            try pl.mxfp4_nax_dec.encode(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yf[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .f32 }, .{});
 +            try pl.mxfp4_nax_dec.encode(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yb[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{});
-+            try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yr[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{ .head_dim = 128, .positions = 64, .pos = cv(fp.Ref, pos_buf), .table = cv(fp.Ref, cs_buf) });
++            try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yr[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{ .head_dim = 128, .positions = 128, .pos = cv(fp.Ref, pos_buf), .table = cv(fp.Ref, cs_buf) });
 +            try pl.mxfp4_nax_dec.encodeActq(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, ya[1]), .{ .k = mk, .n = mn, .rows = rows, .out = .bf16 }, .{}, .{ .y_stride = mn });
 +            try pl.mxfp4_nax_dec.encodeDual(&mp, s.e, cv(fp.Ref, x), cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), cv(fp.Ref, yd1[1]), mn, cv(fp.Ref, w2_ref), cv(fp.Ref, s2_ref), cv(fp.Ref, yd2[1]), mn, mk, rows);
 +            var r0: u32 = 0;
@@ -7292,7 +8359,7 @@ index 0240cc601d..56b83d72f5 100644
 +                const pr: fp.Ref = .{ .buf = pos_buf.buf, .off = pos_buf.off + @as(usize, r0) * 4 };
 +                try pl.mxfp4_nax_dec.encode(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yfr, .{ .k = mk, .n = mn, .rows = nr, .out = .f32 }, .{});
 +                try pl.mxfp4_nax_dec.encode(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), ybr, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{});
-+                try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yrr, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{ .head_dim = 128, .positions = 64, .pos = pr, .table = cv(fp.Ref, cs_buf) });
++                try pl.mxfp4_nax_dec.encodeRope(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yrr, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{ .head_dim = 128, .positions = 128, .pos = pr, .table = cv(fp.Ref, cs_buf) });
 +                try pl.mxfp4_nax_dec.encodeActq(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yar, .{ .k = mk, .n = mn, .rows = nr, .out = .bf16 }, .{}, .{ .y_stride = mn });
 +                try pl.mxfp4_nax_dec.encodeDual(&mp, s.e, xr, cv(fp.Ref, w_ref), cv(fp.Ref, s_ref), yd1r, mn, cv(fp.Ref, w2_ref), cv(fp.Ref, s2_ref), yd2r, mn, mk, nr);
 +            }
