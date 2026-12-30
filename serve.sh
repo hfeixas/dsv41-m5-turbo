@@ -1,10 +1,10 @@
 #!/usr/bin/env zsh
-# Serves DeepSeek-V4.1-Flash-1214 (Piecrust) with the full M5 Ultra 512 GB turbo recipe.
-# Set MODEL_DIR to your local DeepSeek-V4.1-Flash-1214-Piecrust directory.
+# Serves DeepSeek-V4.1-Flash-1214 with the full M5 Ultra 512 GB turbo recipe.
+# Set MODEL_DIR to your local DeepSeek-V4.1-Flash-1214 checkpoint directory.
 set -eu
 
 ROOT="${0:A:h}"
-MODEL_DIR="${MODEL_DIR:?Set MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214-Piecrust}"
+MODEL_DIR="${MODEL_DIR:?Set MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214}"
 BIN="${TENSORFOLD_BIN:-$ROOT/bin/tensorfold-dsv41}"
 TOKEN_MAP_BIN="${TOKEN_MAP_BIN:-$ROOT/bin/tf-dsv41-token-map}"
 ASSETS_DIR="${ASSETS_DIR:-$ROOT/.build/dsv41-assets}"

@@ -1,6 +1,6 @@
 # dsv41-m5-turbo
 
-Experimental high-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (Piecrust MXFP4 MoE + 3-stage DSpark drafter + 2x 91.5 GiB Engram tables)** at **184–207 tok/s** on a single **Apple M5 Ultra (512 GB unified memory)** with **1M context** and **multimodal vision** enabled.
+Experimental high-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`: MXFP4 MoE + FP8 dense + 3-stage DSpark drafter + 2x 91.5 GiB Engram tables)** at **184–207 tok/s** on a single **Apple M5 Ultra (512 GB unified memory)** with **1M context** and **multimodal vision** enabled.
 
 > **Disclaimer:** Upstream [TensorFold](https://github.com/ashhart/TensorFold) enforces strict *"Zero lossy, everywhere"* 0-ULP bit-identical arithmetic and `drafted == plain` token parity. This repository packages an **unofficial, slightly lossy local speed recipe** alongside the strictly 0-ULP Metal 4 NAX kernel patches submitted upstream ([#12532](https://github.com/ashhart/TensorFold/pull/12532), [#12644](https://github.com/ashhart/TensorFold/pull/12644)).
 
@@ -29,7 +29,7 @@ At `1/2/3/4/6/8` verify rows (`12.75 / 15.42 / 18.09 / 20.04 / 25.0 / 28.0 ms`, 
 ### Prerequisites
 - Apple M5 Ultra Mac Studio with **512 GB** unified memory (macOS 26+ / Metal 4 NAX)
 - **Zig `0.17.0`** on `PATH` (or pass `ZIG=/path/to/zig`)
-- Local **`DeepSeek-V4.1-Flash-1214-Piecrust`** checkpoint directory (with packed Engram shards)
+- Local **`DeepSeek-V4.1-Flash-1214`** checkpoint directory (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, with packed Engram shards)
 
 ### 1. Build
 ```bash
@@ -39,7 +39,7 @@ Clones TensorFold at pinned commit `91e55bb8f4775bf416d38453aaa21b2874c3961d`, a
 
 ### 2. Serve
 ```bash
-MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214-Piecrust ./serve.sh
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1214 ./serve.sh
 ```
 Automatically generates `.build/dsv41-assets/engram-token-map.bin` on first start if missing, launches the macOS VM compressor watchdog (`guard.zsh`), and serves an OpenAI-compatible endpoint on `http://127.0.0.1:8300/v1`.
 
