@@ -6,7 +6,7 @@ High-throughput Metal 4 NAX recipe for running **`DeepSeek-V4.1-Flash-1214` (`de
 
 ---
 
-## Measured Single-Stream Throughput (Apple M5 Ultra, 512 GB, 1M Context, `--parallel 4 --vision`)
+## Measured Single-Stream Throughput (Apple M5 Ultra, 512 GB, 1M Context, `--parallel 8 --vision`)
 
 | Workload | Turbo Recipe (Lossy + 0-ULP) | Upstream 0-ULP (`#12644`) | Details |
 | :--- | :---: | :---: | :--- |
@@ -40,7 +40,7 @@ Calibrated target verification latency across row counts (`TF_DSV41_CALIB=zig`, 
 - Marginal row slope drops from `~1.5 ms/row` (`2–16` rows) down to **`~0.50 ms/row`** (`17–32` rows) and **`~0.38 ms/row`** (`33–64` rows) thanks to 0-mul shift-only MXFP4 unpack across all dense SIMT (`R = 1..2`), dense NAX, and MoE `xdec` kernels, adaptive CSA2 NAX Split-K (`1..8` invariant, `9..16 -> sp=4`, `17..24 -> sp=2`, `25..32 -> sp=1`) + register-fused 0-ULP `segs_oq` at `R >= 48` (eliminating `s.o` writes, `f.actq`, and 40 barriers), single-pass Metal 4 NAX router `gate_plan_turbo_nax` (`MT = 8/16/24/32/48/64`, `16` experts/TG, `KS = 8`, direct device `tX/tW`) for both the 384-expert target (`R >= 8`) and the 128-expert DSpark drafter (`R >= 4`, with zero pruning via decoupled `TF_DSV41_FAST_GATE`), single-`MT` `8 KiB` (`4 TGs/core`) Metal 4 NAX dense MXFP4 `nax16` (`KS=8`) + `ks4_ns2` (`KS=4 NS=2`, 1 accumulator/SG with zero spills up to `MT = 64` for `wo_a` fused `actq32` at `R >= 9` and wide-`N` `wq_b`/`lm_head` at `R >= 17`) + `FP8 NAX16` `main_proj` kernels, tier-split (`r16` / `r32` / `r64`, eliminating `<24..64>` register pressure at smaller batches) `8 KiB` (`4 TGs/core`) `KS=4 NS=2` direct-`tX` `xdec_up_nax_direct` (fused SwiGLU + `xdec_actq32` with `acc.store` for `MT <= 16`, lowered to `R >= 8`, removing standalone `xdec_actq_b4` and 40 barriers) & tier-split `KS=8` `xdec_down_nax` (`320` TGs/expert, `R >= 5`, 0-ULP with `xdec_down_simt`), 2x-unrolled dual `w1+w3` SIMT `xdec_up_multi`, 4-bucket GPU-indirect `xdec` dispatch (`1`, `2`, `3..4`, `>=5`), static-extent Metal 4 NAX slices, and multi-stream Coalesced Top-P routing.
 - **Accuracy gate**: Passes **14/14** hard checks (exact multi-digit & modular math, logic riddles, strict JSON schema, 5 executable Python benchmarks with `assert`s, multi-turn recall, vision PNG) both **solo** and **under concurrent 8-stream load**.
 
-> **Concurrency vs. RAM Tip:** `--parallel 4 --context 1048576 --prompt-cache-gib 32` keeps `~328 GiB` wired with `3–5 GiB` free headroom on 512 GB. For `--parallel 8`, run `PARALLEL=8 PROMPT_CACHE_GIB=16 ./serve.sh` (automatically enables `TF_DSV41_DEPTH_FAIR=1.5` to pull straggler streams in and maximize 8-stream wall-clock aggregate).
+> **Concurrency vs. RAM Tip:** Default `./serve.sh` runs `--parallel 8 --context 1048576 --prompt-cache-gib 16` with `TF_DSV41_DEPTH_FAIR=1.5` (`~339 GiB` wired, `~431 GiB` of `470 GiB` budget — zero single-stream penalty, full 8-stream scaling out of the box). For a larger prompt cache at 4 lanes, run `PARALLEL=4 PROMPT_CACHE_GIB=32 ./serve.sh`.
 
 ---
 
@@ -67,8 +67,8 @@ Automatically generates `.build/dsv41-assets/engram-token-map.bin` on first star
 ```bash
 python3 bench/verify_server.py
 python3 bench/bench_decode.py --out decode.jsonl
-python3 bench/bench_multistream.py --mode all      # 1/2/4-stream scaling + 14-check accuracy
-python3 bench/bench_multistream.py --mode scale8   # requires PARALLEL=8
+python3 bench/bench_multistream.py --mode all8     # 1/2/4/8-stream scaling + 14-check accuracy
+python3 bench/bench_multistream.py --mode scale8   # 1/2/4/8-stream throughput only
 ```
 
 ---
@@ -99,9 +99,9 @@ To run with **strict 0-ULP lossless arithmetic** on the same binary, unset `TF_D
 
 ---
 
-## Unified Memory Footprint on 512 GB M5 Ultra (`--parallel 4`)
-- **Wired Metal weights + pinned Layer-1 Engram + 1M KV + 32 GiB prompt cache**: `~328 GiB`
-- **macOS Unified Buffer Cache (UBC) holding Layer-14 Engram hot pages**: `~120–123 GiB` reclaimable file cache
+## Unified Memory Footprint on 512 GB M5 Ultra (`--parallel 8`, default)
+- **Wired Metal weights + pinned Layer-1 Engram + 8x 1M KV slots + 16 GiB prompt cache**: `~339 GiB` (`~431 GiB` of `470 GiB` budget; `~328 GiB` wired with `PARALLEL=4 PROMPT_CACHE_GIB=32`)
+- **macOS Unified Buffer Cache (UBC) holding Layer-14 Engram hot pages**: `~110–120 GiB` reclaimable file cache
 - **Free headroom enforced by `guard.zsh`**: `3–5+ GiB` free, `0` request refusals or memory-pressure events
 
 ## License

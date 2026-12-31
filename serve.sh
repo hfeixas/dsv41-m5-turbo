@@ -14,8 +14,8 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8300}"
 SERVED_NAME="${SERVED_NAME:-deepseek-v41-flash-1214-official}"
 CONTEXT="${CONTEXT:-1048576}"
-PARALLEL="${PARALLEL:-4}"
-PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-32}"
+PARALLEL="${PARALLEL:-8}"
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-16}"
 ENABLE_VISION="${ENABLE_VISION:-1}"
 ENABLE_MEMGUARD="${ENABLE_MEMGUARD:-1}"
 
@@ -60,7 +60,7 @@ export TF_DSV41_HEAD_FP8="${TF_DSV41_HEAD_FP8:-mxfp4}"
 export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.52}"
 
 # 3. Speculative draft shaping & multi-stream fairness scheduling
-# For 8-stream high-concurrency deployments on 512 GB: PARALLEL=8 PROMPT_CACHE_GIB=16 ./serve.sh
+# Defaults to 8 lanes + 16 GiB prompt cache on 512 GB (or PARALLEL=4 PROMPT_CACHE_GIB=32 ./serve.sh for a larger cache)
 export TF_DSV41_DEPTH="${TF_DSV41_DEPTH:-cost}"
 export TF_DSV41_DEPTH_JOINT="${TF_DSV41_DEPTH_JOINT:-2}"
 if (( PARALLEL >= 6 )); then

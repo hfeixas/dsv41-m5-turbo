@@ -59,8 +59,8 @@ def main():
     ap.add_argument(
         "--mode",
         choices=["all", "scale4", "scale8", "all8", "acc"],
-        default="all",
-        help="Benchmark mode (default: all = 1/2/4-stream scaling + 14-check accuracy)",
+        default="all8",
+        help="Benchmark mode (default: all8 = 1/2/4/8-stream scaling + 14-check accuracy)",
     )
     ap.add_argument("--skip-vision", action="store_true", help="Skip multimodal --vision check")
     args = ap.parse_args()
@@ -309,10 +309,12 @@ def main():
         run_parallel("4-STREAM CODE", code8[:4])
         run_parallel("4-STREAM MIXED (T=0 + T=1)", mixed8[:4])
     if args.mode in ("all8", "scale8"):
+        code8_512 = [(name, prompt, 512, temp, effort) for name, prompt, _, temp, effort in code8]
         run_parallel("1-STREAM CODE", code8[:1])
         run_parallel("2-STREAM CODE", code8[:2])
         run_parallel("4-STREAM CODE", code8[:4])
         run_parallel("8-STREAM CODE", code8)
+        run_parallel("8-STREAM CODE (512 tok)", code8_512)
         run_parallel("4-STREAM MIXED (T=0 + T=1)", mixed8[:4])
         run_parallel("8-STREAM MIXED (T=0 + T=1)", mixed8)
     if args.mode in ("all", "all8", "acc"):
