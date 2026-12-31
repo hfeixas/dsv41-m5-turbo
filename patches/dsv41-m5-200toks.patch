@@ -3497,10 +3497,10 @@ index 00471760d8..58c9b80544 100644
          const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
 diff --git a/zig/kernels/metal/deepseek_v41/route_turbo.metal b/zig/kernels/metal/deepseek_v41/route_turbo.metal
 new file mode 100644
-index 0000000000..929db820c0
+index 0000000000..6d1462d6c3
 --- /dev/null
 +++ b/zig/kernels/metal/deepseek_v41/route_turbo.metal
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,803 @@
 +// DeepSeek V4.1 0-ULP 256-thread parallel-softplus router gate+plan kernel (appended to route.metal).
 +#if TF_DSV41_E <= 512
 +#ifndef TF_DSV41_TOPP_ON
@@ -3528,15 +3528,23 @@ index 0000000000..929db820c0
 +};
 +
 +// Cooperative window-aware MoE top-p pruning:
-+// 1. Row 0 (guaranteed committed anchor row) gets min_k + 1 core experts; other rows get min_k core experts.
-+// 2. Multi-stream Coalesced Top-P (nrows >= 9): Pass 1 commits mandatory top-row_min_k core anchors; Pass 2 credits
-+//    already-loaded top-4 Free-Rider experts toward TF_DSV41_TOPP BEFORE promoting cold rank-2/3 experts from DRAM.
-+// 3. Zero-Byte Free-Rider Promotion: any remaining top-k pick already loaded by any row in this window is kept for
++// 1. nrows < 16: Row 0 gets min_k + 1 core experts; other rows get min_k + TOPP core experts.
++// 2. 16 <= nrows < 24: Pass 1 commits row_min_k core anchors; Pass 2 credits hot top-4 free-riders before cold rank promotion.
++// 3. nrows >= 24 (8-16 streams): Exact Parallel Greedy Set-Cover Top-P — Pass 1 locks top-2 (rnk < 2) on all target
++//    layers (or sharp #1 on DSpark at nrows >= 48); Pass 2 iteratively opens the closed top-4 expert maximizing total
++//    squared batch router mass across unsatisfied rows until every row reaches >= TOPP mass and >= 2 experts.
++// 4. Zero-Byte Free-Rider Promotion: any remaining top-k pick already loaded by any row in this window is kept for
 +//    0 extra DRAM bytes (never increases unique nslots).
 +inline void tf_dsv41_prune_window_turbo(int nrows, int topk, int stride_topk, float scale, device int* PICK,
 +                                        device float* WTS, threadgroup Dsv41PlanTgTurbo& m, uint t, uint nt) {
 +#if TF_DSV41_TOPP_ON && TF_CTL == 0
 +    if (nrows > 0) {
++        // DSpark (E <= 128) only prunes at high 16-stream concurrency (nrows >= 48) so 1..8-stream drafting stays lossless.
++        if (TF_DSV41_E <= 128 && nrows < 48) return;
++        const bool hi_batch = (nrows >= 24);
++        const bool ultra_batch = (nrows >= 48);
++        const uint sg = t >> 5u;
++        const uint lane = t & 31u;
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
 +            atomic_store_explicit(&m.cursor[x], 0u, memory_order_relaxed);
@@ -3544,11 +3552,22 @@ index 0000000000..929db820c0
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
 +        const int base_min_k = min(topk, int(TF_DSV41_MIN_K));
 +        const bool coalesced = (nrows >= 16);
++        const bool is_dspark = (TF_DSV41_E <= 128);
++        const bool is_spine = (base_min_k >= 3) && !is_dspark;
++        const float sharp_thresh = (ultra_batch && is_dspark) ? 0.30f : 0.0f;
++        const float row_topp = is_dspark ? 0.56f
++            : is_spine ? min(float(TF_DSV41_TOPP), 0.60f)
++                       : min(float(TF_DSV41_TOPP), 0.50f);
++        const float floor_mass = row_topp;
++        const int rescue_k = min(topk, 2);
++        const int coal_max_rk = is_dspark ? topk : min(topk, 4);
 +        bool core_keep[TF_DSV41_TOPK];
 +        int rnk[TF_DSV41_TOPK];
 +        float rw[TF_DSV41_TOPK];
 +        float f[TF_DSV41_TOPK];
 +        float rtot = 0.0f;
++        float mass = 0.0f;
++        int nk_core = 0;
 +        if (t < uint(nrows)) {
 +            const int row_min_k = (t == 0u && nrows <= 128) ? min(topk, base_min_k + 1) : base_min_k;
 +            const size_t base = size_t(t) * size_t(stride_topk);
@@ -3577,33 +3596,133 @@ index 0000000000..929db820c0
 +                    }
 +                }
 +                for (int i = 0; i < topk; ++i) {
-+                    core_keep[i] = coalesced ? (rnk[i] < row_min_k)
-+                                             : ((excl[i] < float(TF_DSV41_TOPP)) || (rnk[i] < row_min_k));
 +                    const uint eid = m.ids[t * uint(topk) + uint(i)];
-+                    if (core_keep[i] && eid < uint(TF_DSV41_E)) {
-+                        atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
++                    const bool keep_hi = is_dspark ? (rnk[i] == 0 && f[i] >= sharp_thresh) : (rnk[i] < 2);
++                    core_keep[i] = hi_batch ? keep_hi
++                                 : coalesced ? (rnk[i] < row_min_k)
++                                             : ((excl[i] < float(TF_DSV41_TOPP)) || (rnk[i] < row_min_k));
++                    if (core_keep[i]) {
++                        mass += f[i];
++                        nk_core += 1;
++                        if (eid < uint(TF_DSV41_E)) {
++                            atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
++                        }
 +                    }
 +                }
 +            }
 +        }
 +        threadgroup_barrier(mem_flags::mem_threadgroup);
-+        if (coalesced) {
++        if (hi_batch) {
++            const int target_k = min(topk, 2);
 +            if (t < uint(nrows) && rtot > 0.0f) {
-+                float mass = 0.0f;
++                for (int i = 0; i < topk; ++i) {
++                    if (!core_keep[i] && rnk[i] < coal_max_rk) {
++                        const uint eid = m.ids[t * uint(topk) + uint(i)];
++                        if (eid < uint(TF_DSV41_E) && atomic_load_explicit(&m.cursor[eid], memory_order_relaxed) != 0u) {
++                            core_keep[i] = true;
++                            mass += f[i];
++                            nk_core += 1;
++                        }
++                    }
++                }
++            }
++            for (int it = 0; it < 40; ++it) {
++                for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
++                    atomic_store_explicit(&m.count[x], 0u, memory_order_relaxed);
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                if (t < uint(nrows) && rtot > 0.0f && (mass < row_topp || nk_core < target_k)) {
++                    for (int i = 0; i < topk; ++i) {
++                        if (core_keep[i] || rnk[i] >= coal_max_rk) continue;
++                        const uint eid = m.ids[t * uint(topk) + uint(i)];
++                        if (eid < uint(TF_DSV41_E)) {
++                            const uint gain = uint(f[i] * f[i] * 16384.0f) + 1u;
++                            atomic_fetch_add_explicit(&m.count[eid], gain, memory_order_relaxed);
++                        }
++                    }
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                uint my_sc = 0u;
++                uint my_e = uint(TF_DSV41_E);
++                for (uint x = t; x < uint(TF_DSV41_E); x += nt) {
++                    if (atomic_load_explicit(&m.cursor[x], memory_order_relaxed) == 0u) {
++                        const uint sc = atomic_load_explicit(&m.count[x], memory_order_relaxed);
++                        if (sc > my_sc || (sc == my_sc && sc > 0u && x < my_e)) {
++                            my_sc = sc;
++                            my_e = x;
++                        }
++                    }
++                }
++                for (ushort off = 16u; off > 0u; off >>= 1u) {
++                    const uint osc = simd_shuffle_xor(my_sc, off);
++                    const uint oe = simd_shuffle_xor(my_e, off);
++                    if (osc > my_sc || (osc == my_sc && osc > 0u && oe < my_e)) {
++                        my_sc = osc;
++                        my_e = oe;
++                    }
++                }
++                if (lane == 0u) {
++                    m.part_n[sg] = my_sc;
++                    m.part_b0[sg] = my_e;
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                uint best_sc = 0u;
++                uint best_e = uint(TF_DSV41_E);
++                for (uint q = 0u; q < 8u; ++q) {
++                    const uint qsc = m.part_n[q];
++                    const uint qe = m.part_b0[q];
++                    if (qsc > best_sc || (qsc == best_sc && qsc > 0u && qe < best_e)) {
++                        best_sc = qsc;
++                        best_e = qe;
++                    }
++                }
++                if (best_sc == 0u) break;
++                if (t == 0u) atomic_store_explicit(&m.cursor[best_e], 1u, memory_order_relaxed);
++                if (t < uint(nrows) && rtot > 0.0f) {
++                    for (int i = 0; i < topk; ++i) {
++                        if (!core_keep[i] && rnk[i] < coal_max_rk && uint(m.ids[t * uint(topk) + uint(i)]) == best_e) {
++                            core_keep[i] = true;
++                            mass += f[i];
++                            nk_core += 1;
++                        }
++                    }
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            }
++            if (t < uint(nrows) && rtot > 0.0f) {
++                for (int rk = 0; rk < topk && (mass < floor_mass || nk_core < rescue_k); ++rk) {
++                    for (int i = 0; i < topk; ++i) {
++                        if (rnk[i] == rk && !core_keep[i]) {
++                            core_keep[i] = true;
++                            mass += f[i];
++                            nk_core += 1;
++                            const uint eid = m.ids[t * uint(topk) + uint(i)];
++                            if (eid < uint(TF_DSV41_E)) {
++                                atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
++                            }
++                            break;
++                        }
++                    }
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        } else if (coalesced) {
++            if (t < uint(nrows) && rtot > 0.0f) {
++                float cmass = 0.0f;
 +                for (int i = 0; i < topk; ++i) {
 +                    const uint eid = m.ids[t * uint(topk) + uint(i)];
 +                    const bool warm_hi = (rnk[i] < 4) && eid < uint(TF_DSV41_E) &&
 +                        (atomic_load_explicit(&m.cursor[eid], memory_order_relaxed) != 0u);
 +                    if (core_keep[i] || warm_hi) {
 +                        core_keep[i] = true;
-+                        mass += f[i];
++                        cmass += f[i];
 +                    }
 +                }
-+                for (int rk = 0; rk < topk && mass < float(TF_DSV41_TOPP); ++rk) {
++                for (int rk = 0; rk < topk && cmass < float(TF_DSV41_TOPP); ++rk) {
 +                    for (int i = 0; i < topk; ++i) {
 +                        if (rnk[i] == rk && !core_keep[i]) {
 +                            core_keep[i] = true;
-+                            mass += f[i];
++                            cmass += f[i];
 +                            const uint eid = m.ids[t * uint(topk) + uint(i)];
 +                            if (eid < uint(TF_DSV41_E))
 +                                atomic_store_explicit(&m.cursor[eid], 1u, memory_order_relaxed);
@@ -4181,6 +4300,8 @@ index 0000000000..929db820c0
 +TF_ROUTE_NAX_INST(32)
 +TF_ROUTE_NAX_INST(48)
 +TF_ROUTE_NAX_INST(64)
++TF_ROUTE_NAX_INST(80)
++TF_ROUTE_NAX_INST(96)
 +#endif
 +#endif
 diff --git a/zig/kernels/metal/deepseek_v41/sources.zig b/zig/kernels/metal/deepseek_v41/sources.zig
@@ -7276,7 +7397,7 @@ index 6daafa9ef9..8ead36438b 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/metal/forward.zig b/zig/src/families/deepseek_v41/metal/forward.zig
-index 445060a089..4567a2e4f6 100644
+index 445060a089..9861ee3e88 100644
 --- a/zig/src/families/deepseek_v41/metal/forward.zig
 +++ b/zig/src/families/deepseek_v41/metal/forward.zig
 @@ -10,7 +10,7 @@ const segs = @import("segs.zig");
@@ -7308,7 +7429,104 @@ index 445060a089..4567a2e4f6 100644
          return off;
      }
  
-@@ -209,10 +215,14 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, l: *const weight
+@@ -141,22 +147,92 @@ pub fn prepareIds(b: *const Bufs, c: *const Config, pieces: []const Piece, lk: ?
+     return lk orelse error.EngramLookupMissing;
+ }
+ 
+-/// Engram layer index `li`'s rows of the pieces into rows[li] (a source's reads in flight are waited for).
++/// Engram layer index `li`'s rows of the pieces into rows[li] (batched across all pieces in one parallel source call).
+ pub fn fillRows(b: *const Bufs, c: *const Config, pieces: []const Piece, l: Lookup, li: usize) !void {
+     const K = c.hashCols() * c.engram_head_dim;
+     var n: usize = 0;
+     for (pieces) |pc| n += pc.ids.len;
+     const out: []u16 = @alignCast(std.mem.bytesAsSlice(u16, b.bytes(b.rows[li], 2 * n * K)));
++    if (pieces.len <= 1 or l.source == null) {
++        var r0: usize = 0;
++        for (pieces) |pc| {
++            try l.host.windowRows(l.a, l.source, pc.ids, pc.lookback, c.engram_layers.items()[li], 0, 1, c.engram_head_dim, out[r0 * K ..][0 .. pc.ids.len * K]);
++            r0 += pc.ids.len;
++        }
++        return;
++    }
++    const s = l.source.?;
++    const layer_id = c.engram_layers.items()[li];
++    const hli = std.mem.indexOfScalar(u32, l.host.layer_ids, layer_id) orelse return error.NotEngram;
++    const L = l.host.layer_ids.len;
++    const C: usize = l.host.cols();
++    const total_idx = n * C;
++    var stack_idx: [R * 24]i64 = undefined;
++    const all_idx: []i64 = if (total_idx <= stack_idx.len) stack_idx[0..total_idx] else try l.a.alloc(i64, total_idx);
++    defer if (total_idx > stack_idx.len) l.a.free(all_idx);
++    var max_piece: usize = 0;
++    for (pieces) |pc| max_piece = @max(max_piece, pc.ids.len);
++    const max_h = max_piece * L * C;
++    var stack_h: [R * 2 * 24]i64 = undefined;
++    const hashes: []i64 = if (max_h <= stack_h.len) stack_h[0..max_h] else try l.a.alloc(i64, max_h);
++    defer if (max_h > stack_h.len) l.a.free(hashes);
+     var r0: usize = 0;
+     for (pieces) |pc| {
+-        try l.host.windowRows(l.a, l.source, pc.ids, pc.lookback, c.engram_layers.items()[li], 0, 1, c.engram_head_dim, out[r0 * K ..][0 .. pc.ids.len * K]);
++        const ph = hashes[0 .. pc.ids.len * L * C];
++        l.host.hash(pc.ids, pc.lookback, ph);
++        for (0..pc.ids.len) |t| {
++            @memcpy(all_idx[(r0 + t) * C ..][0..C], ph[(t * L + hli) * C ..][0..C]);
++        }
+         r0 += pc.ids.len;
+     }
++    try s.vtable.rows(s.ptr, hli, all_idx, c.engram_head_dim, out);
+ }
+ 
+-/// Starts reading every Engram layer's rows of the pieces from the source (no source: nothing to start).
++/// Starts reading every Engram layer's rows of the pieces from the source (batched across all pieces per layer).
+ pub fn prefetchRows(pieces: []const Piece, l: Lookup) void {
+-    for (pieces) |pc| l.host.prefetch(l.a, l.source, pc.ids, pc.lookback, 0, 1);
++    const s = l.source orelse return;
++    if (pieces.len <= 1) {
++        for (pieces) |pc| l.host.prefetch(l.a, l.source, pc.ids, pc.lookback, 0, 1);
++        return;
++    }
++    const L = l.host.layer_ids.len;
++    const C: usize = l.host.cols();
++    var n: usize = 0;
++    var max_piece: usize = 0;
++    for (pieces) |pc| {
++        n += pc.ids.len;
++        max_piece = @max(max_piece, pc.ids.len);
++    }
++    if (n == 0 or L == 0 or C == 0) return;
++    const total_all = n * L * C;
++    var stack_all: [R * 2 * 24]i64 = undefined;
++    const all_idx: []i64 = if (total_all <= stack_all.len) stack_all[0..total_all] else (l.a.alloc(i64, total_all) catch {
++        for (pieces) |pc| l.host.prefetch(l.a, l.source, pc.ids, pc.lookback, 0, 1);
++        return;
++    });
++    defer if (total_all > stack_all.len) l.a.free(all_idx);
++    const max_h = max_piece * L * C;
++    var stack_h: [R * 2 * 24]i64 = undefined;
++    const hashes: []i64 = if (max_h <= stack_h.len) stack_h[0..max_h] else (l.a.alloc(i64, max_h) catch {
++        for (pieces) |pc| l.host.prefetch(l.a, l.source, pc.ids, pc.lookback, 0, 1);
++        return;
++    });
++    defer if (max_h > stack_h.len) l.a.free(hashes);
++    var r0: usize = 0;
++    for (pieces) |pc| {
++        const ph = hashes[0 .. pc.ids.len * L * C];
++        l.host.hash(pc.ids, pc.lookback, ph);
++        for (0..L) |hli| {
++            const layer_dst = all_idx[hli * n * C ..][0 .. n * C];
++            for (0..pc.ids.len) |t| {
++                @memcpy(layer_dst[(r0 + t) * C ..][0..C], ph[(t * L + hli) * C ..][0..C]);
++            }
++        }
++        r0 += pc.ids.len;
++    }
++    for (0..L) |hli| {
++        s.vtable.issue(s.ptr, hli, all_idx[hli * n * C ..][0 .. n * C]) catch {};
++    }
+ }
+ 
+ /// The tokens' embedding rows into all four streams of streams[0], and the one-hot pre mix.
+@@ -209,10 +285,14 @@ fn engram(x: *const Ctx, e: mtl.ComputeEncoder, b: *const Bufs, l: *const weight
      } else if (bf16) |v| {
          try g.mv(&x.p.glue, e, b.emb, v.w, b.ekv, x.rows, v.k, v.n, false);
      } else {
@@ -7325,7 +7543,7 @@ index 445060a089..4567a2e4f6 100644
              try t.encode(&x.p.tile, e, cv(t.Ref, b.emb), cv(t.Ref, w.wkv.w), cv(t.Ref, w.wkv.s), cv(t.Ref, b.ekv), tc, .{});
          } else try eng.encodeWkv(p, e, cv(eng.Ref, b.emb), cv(eng.Ref, w.wkv.w), cv(eng.Ref, w.wkv.s), cv(eng.Ref, b.roots), cv(eng.Ref, b.ekv), call);
      }
-@@ -237,16 +247,26 @@ pub fn encodeHead(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
+@@ -237,16 +317,26 @@ pub fn encodeHead(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
          g.rmsnorm(gp, e, b.hf, m.top.norm, b.hfn, x.rows, c.hidden, c.eps);
          e.barrier();
      }
@@ -7353,7 +7571,7 @@ index 445060a089..4567a2e4f6 100644
      } else if (m.top.head_lbf11 != null and x.p.lbf11 != null and x.p.decode_turbo != null and m.top.head_lbf11.?.k % 256 == 0 and m.top.head_lbf11.?.n > 4096) {
          pipelines.decode_turbo.lbf11Head(&x.p.decode_turbo.?, e, b.hfn, m.top.head_lbf11.?, b.logits, x.rows);
      } else if (m.top.head_lbf11 != null and x.p.lbf11 != null and x.rows <= R) {
-@@ -254,18 +274,18 @@ fn encodeHeadProj(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
+@@ -254,18 +344,18 @@ fn encodeHeadProj(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs
      } else {
          try g.mv(gp, e, b.hfn, m.top.head, b.logits, x.rows, c.hidden, c.vocab, true);
      }
@@ -7376,7 +7594,7 @@ index 445060a089..4567a2e4f6 100644
  }
  
  /// Command buffers a round of `run` is cut into: the GPU runs one while the host encodes the next.
-@@ -296,6 +316,7 @@ pub fn run(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs) !void {
+@@ -296,6 +386,7 @@ pub fn run(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs) !void {
  pub const Hooks = struct {
      ctx: *anyopaque,
      rows: ?*const fn (ctx: *anyopaque, li: usize) anyerror!void = null,
@@ -7384,7 +7602,7 @@ index 445060a089..4567a2e4f6 100644
      then: ?*const fn (ctx: *anyopaque) void = null,
  };
  
-@@ -329,8 +350,13 @@ pub fn runTail(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks,
+@@ -329,8 +420,13 @@ pub fn runTail(x: *const Ctx, q: mtl.Queue, m: Model, b: *const Bufs, h: Hooks,
          };
          const cb = q.commandBuffer();
          const e = cb.compute(.concurrent);
@@ -7400,7 +7618,7 @@ index 445060a089..4567a2e4f6 100644
          e.end();
          ok catch |err| {
              if (n > 0) cbs[n - 1].wait();
-@@ -379,7 +405,7 @@ fn bookBuffers(r: *round_prof.Round, cbs: []const mtl.CommandBuffer, committed:
+@@ -379,7 +475,7 @@ fn bookBuffers(r: *round_prof.Round, cbs: []const mtl.CommandBuffer, committed:
  const secondsNs = round_prof.secondsNs;
  
  /// Layers lo .. hi of the forward, the embedding before layer 0 (full model only) and the head after the last.
@@ -7409,7 +7627,7 @@ index 445060a089..4567a2e4f6 100644
      if (lo == 0 and m.first_layer == 0) {
          try encodeEmbed(x, e, m, b);
          e.barrier();
-@@ -404,7 +430,24 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
+@@ -404,7 +500,24 @@ fn encodeRange(x: *const Ctx, e: mtl.ComputeEncoder, m: Model, b: *const Bufs, l
          pre_done = fuse_next;
          if (fuse_head) head_norm_done = true;
      }
@@ -7529,7 +7747,7 @@ index 6469f5f5fa..71ab7f42ab 100644
      }
      try std.testing.expect(std.mem.indexOf(u8, src, "tf_dsv41_fp8_fast1") == null);
 diff --git a/zig/src/families/deepseek_v41/metal/glue.zig b/zig/src/families/deepseek_v41/metal/glue.zig
-index cd54871ee8..bcc02e1c55 100644
+index cd54871ee8..71d785519f 100644
 --- a/zig/src/families/deepseek_v41/metal/glue.zig
 +++ b/zig/src/families/deepseek_v41/metal/glue.zig
 @@ -171,16 +171,67 @@ pub fn gatePlan(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Re
@@ -7580,10 +7798,10 @@ index cd54871ee8..bcc02e1c55 100644
 +    e.dispatchGroups(mtl.Size.of((experts + 3) / 4 * row_groups, 1, 1), mtl.Size.of(256, 1, 1));
 +}
 +
-+/// Single-pass Metal 4 NAX router gate+plan (16 experts/TG, MT=8/16/24/32/48/64, tiled tg.y up to 128 rows).
-+pub fn gatePlanTurboNax(pipes: *const [6]mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, gx_up: u32, gx_dn: u32) void {
++/// Single-pass Metal 4 NAX router gate+plan (16 experts/TG, MT=8..96 single-pass, 97..128 via 2x MT=64).
++pub fn gatePlanTurboNax(pipes: *const [8]mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, plan: [4]Ref, x: Ref, gate: Ref, sync: Ref, rows: u32, k: u32, experts: u32, topk: u32, scale: f32, gx_up: u32, gx_dn: u32) void {
 +    std.debug.assert(rows > 0 and rows <= 128 and experts <= 512 and experts % 16 == 0 and k % 32 == 0 and gx_up < 4096 and gx_dn < 4096);
-+    const tier: struct { idx: usize, mt: u32 } = if (rows <= 8) .{ .idx = 0, .mt = 8 } else if (rows <= 16) .{ .idx = 1, .mt = 16 } else if (rows <= 24) .{ .idx = 2, .mt = 24 } else if (rows <= 32) .{ .idx = 3, .mt = 32 } else if (rows <= 48) .{ .idx = 4, .mt = 48 } else .{ .idx = 5, .mt = 64 };
++    const tier: struct { idx: usize, mt: u32 } = if (rows <= 8) .{ .idx = 0, .mt = 8 } else if (rows <= 16) .{ .idx = 1, .mt = 16 } else if (rows <= 24) .{ .idx = 2, .mt = 24 } else if (rows <= 32) .{ .idx = 3, .mt = 32 } else if (rows <= 48) .{ .idx = 4, .mt = 48 } else if (rows <= 64) .{ .idx = 5, .mt = 64 } else if (rows <= 80) .{ .idx = 6, .mt = 80 } else if (rows <= 96) .{ .idx = 7, .mt = 96 } else .{ .idx = 5, .mt = 64 };
 +    const r_tiles: u32 = (rows + tier.mt - 1) / tier.mt;
 +    const x_safe = x.off + @as(usize, r_tiles) * tier.mt * k * 2 <= x.buf.length();
 +    const k_flags: u32 = (k & 0x7FFF_FFFF) | (if (x_safe) @as(u32, 0x8000_0000) else 0);
@@ -8505,7 +8723,7 @@ index 091356827a..36e87e633a 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/metal/pipelines.zig b/zig/src/families/deepseek_v41/metal/pipelines.zig
-index 4ae2536e09..b5fd82cc3d 100644
+index 4ae2536e09..4a19c008cd 100644
 --- a/zig/src/families/deepseek_v41/metal/pipelines.zig
 +++ b/zig/src/families/deepseek_v41/metal/pipelines.zig
 @@ -18,6 +18,8 @@ pub const xmma = @import("experts_mma.zig");
@@ -8521,7 +8739,7 @@ index 4ae2536e09..b5fd82cc3d 100644
      return .{ .prefill = prefill_tensorops == .turbo, .decode = false };
  }
  
-+pub const GatePlanNax = [6]mtl.Pipeline;
++pub const GatePlanNax = [8]mtl.Pipeline;
 +
  pub const Pipelines = struct {
      fp8: fp8.Pipelines,
@@ -8556,7 +8774,7 @@ index 4ae2536e09..b5fd82cc3d 100644
          nax_turbo: ?bool = null,
      };
  
-@@ -166,8 +179,31 @@ pub const Pipelines = struct {
+@@ -166,8 +179,32 @@ pub const Pipelines = struct {
          errdefer p.gate_plan.deinit();
          p.gate_plan_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan") else null;
          errdefer if (p.gate_plan_dspark) |gp| gp.deinit();
@@ -8578,7 +8796,8 @@ index 4ae2536e09..b5fd82cc3d 100644
 +            if (p.gate_plan_turbo_anchor) |r| r.deinit();
 +            if (p.gate_plan_turbo_anchor_nax) |arr| for (arr) |x| x.deinit();
 +        }
-+        const gt_ds = if (nax_turbo and c.mtp_layers > 0 and c.dspark_experts > 0 and c.dspark_experts <= 512) (routeTurboBundle(a, device, c.dspark_experts, c.dspark_topk, 0.0, c.dspark_topk, true) catch null) else null;
++        const dspark_topp: f32 = if (topp_f32 > 0.0) 0.56 else 0.0;
++        const gt_ds = if (nax_turbo and c.mtp_layers > 0 and c.dspark_experts > 0 and c.dspark_experts <= 512) (routeTurboBundle(a, device, c.dspark_experts, c.dspark_topk, dspark_topp, @min(c.dspark_topk, 2), true) catch null) else null;
 +        p.gate_plan_dspark_turbo = if (gt_ds) |g| g.base else null;
 +        p.gate_plan_dspark_turbo_nax = if (gt_ds) |g| g.nax else null;
 +        errdefer {
@@ -8588,7 +8807,7 @@ index 4ae2536e09..b5fd82cc3d 100644
          p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
          errdefer p.topk512.deinit();
          p.topk_bounded = try topk_bounded.Pipelines.load(device);
-@@ -184,6 +220,12 @@ pub const Pipelines = struct {
+@@ -184,6 +221,12 @@ pub const Pipelines = struct {
          errdefer if (p.xdec) |*q| q.deinit();
          p.fp8_dec = if (nax_turbo) fp8_nax_dec.Pipelines.load(device) catch null else null;
          errdefer if (p.fp8_dec) |*q| q.deinit();
@@ -8601,7 +8820,7 @@ index 4ae2536e09..b5fd82cc3d 100644
          p.decode_turbo = if (nax_turbo) decode_turbo.Pipelines.load(device) catch null else null;
          errdefer if (p.decode_turbo) |*q| q.deinit();
          p.decode_fused = if (nax_turbo) decode_fused.Pipelines.load(device) catch null else null;
-@@ -225,6 +267,12 @@ pub const Pipelines = struct {
+@@ -225,6 +268,12 @@ pub const Pipelines = struct {
          p.gate_plan.deinit();
          if (p.gate_plan_dspark) |gp| gp.deinit();
          if (p.gate_plan_256) |r| r.deinit();
@@ -8614,7 +8833,7 @@ index 4ae2536e09..b5fd82cc3d 100644
          p.topk512.deinit();
          p.topk_bounded.deinit();
          p.cand.deinit();
-@@ -233,6 +281,8 @@ pub const Pipelines = struct {
+@@ -233,6 +282,8 @@ pub const Pipelines = struct {
          if (p.xnax) |*q| q.deinit();
          if (p.xdec) |*q| q.deinit();
          if (p.fp8_dec) |*q| q.deinit();
@@ -8623,7 +8842,7 @@ index 4ae2536e09..b5fd82cc3d 100644
          if (p.decode_turbo) |*q| q.deinit();
          if (p.decode_fused) |*q| q.deinit();
          if (p.prefill_fused) |*q| q.deinit();
-@@ -246,6 +296,27 @@ pub const Pipelines = struct {
+@@ -246,6 +297,27 @@ pub const Pipelines = struct {
          p.gate_fast.deinit();
      }
  
@@ -8635,7 +8854,7 @@ index 4ae2536e09..b5fd82cc3d 100644
 +        return p.gate_plan_turbo;
 +    }
 +
-+    /// Matching Metal 4 NAX router gate+plan pipelines (MT=8/16/24/32/48/64) for `layer`, or null when unavailable.
++    /// Matching Metal 4 NAX router gate+plan pipelines (MT=8/16/24/32/48/64/80/96) for `layer`, or null when unavailable.
 +    pub fn gatePlanTurboNaxFor(p: *const Pipelines, c: *const Config, layer: u32) ?*const GatePlanNax {
 +        if (p.gate_plan_turbo_anchor_nax) |*anc| {
 +            if (isSpineLayer(c, layer)) return anc;
@@ -8651,7 +8870,7 @@ index 4ae2536e09..b5fd82cc3d 100644
      /// Loads native Metal 4 TFQ routed MoE pipelines on demand when TFQ sidecars are active.
      pub fn enableTfq6(p: *Pipelines, device: mtl.Device) !void {
          if (p.tfq6 != null) return;
-@@ -271,10 +342,52 @@ pub fn routeSource(a: std.mem.Allocator, e: u32, topk: u32) ![]u8 {
+@@ -271,10 +343,52 @@ pub fn routeSource(a: std.mem.Allocator, e: u32, topk: u32) ![]u8 {
      return try std.fmt.allocPrint(a, "#define TF_DSV41_E {d}\n#define TF_DSV41_TOPK {d}\n{s}", .{ e, topk, sources.dsv41.route });
  }
  
@@ -8681,7 +8900,7 @@ index 4ae2536e09..b5fd82cc3d 100644
 +        var built: usize = 0;
 +        var ok = true;
 +        var nbuf: [64]u8 = undefined;
-+        for ([_]u32{ 8, 16, 24, 32, 48, 64 }, 0..) |mt, mi| {
++        for ([_]u32{ 8, 16, 24, 32, 48, 64, 80, 96 }, 0..) |mt, mi| {
 +            const nm = std.fmt.bufPrint(&nbuf, "tf_dsv41_route_gate_plan_turbo_nax_r{d}", .{mt}) catch {
 +                ok = false;
 +                break;
