@@ -60,7 +60,9 @@ export TF_DSV41_HEAD_FP8="${TF_DSV41_HEAD_FP8:-mxfp4}"
 export TF_DSV41_EXPERT_TOPP="${TF_DSV41_EXPERT_TOPP:-0.52}"
 
 # 3. Speculative draft shaping & multi-stream fairness scheduling
-# Defaults to 8 lanes + 16 GiB prompt cache on 512 GB (or PARALLEL=4 PROMPT_CACHE_GIB=32 ./serve.sh for a larger cache)
+# Defaults to 8 lanes x 1M context + 16 GiB prompt cache on 512 GB
+# (use PARALLEL=16 CONTEXT=524288 ./serve.sh for 16 streams in the same KV footprint,
+#  or PARALLEL=4 PROMPT_CACHE_GIB=32 ./serve.sh for a larger prompt cache)
 export TF_DSV41_DEPTH="${TF_DSV41_DEPTH:-cost}"
 export TF_DSV41_DEPTH_JOINT="${TF_DSV41_DEPTH_JOINT:-2}"
 if (( PARALLEL >= 6 )); then
